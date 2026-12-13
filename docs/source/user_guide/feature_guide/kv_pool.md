@@ -313,6 +313,49 @@ Currently, the key-value pool in PD Disaggregate only stores the kv cache genera
 }
 ```
 
+##### Pull only the prefix the decoder is missing
+
+`MultiConnector` gives each request to the first child that reports a hit. On the decode node, a request therefore either pulls its whole prompt from the prefill node and ignores the KV pool, or loads the pool part and recomputes the rest. To let a request use both sources, with the prefix loaded from the KV pool and only the rest pulled from the prefill node, replace `MultiConnector` with `AscendMPPDMultiConnector` in the `kv-transfer-config` of both nodes. The decode node also needs `consumer_is_to_load: true` on its `AscendStoreConnector` child:
+
+```json
+{
+    "kv_connector": "AscendMPPDMultiConnector",
+    "kv_role": "kv_consumer",
+    "kv_connector_extra_config": {
+        "connectors": [
+            {
+                "kv_connector": "MooncakeConnectorV1",
+                "kv_role": "kv_consumer",
+                "kv_port": "20002",
+                "kv_connector_extra_config": {
+                    "prefill": {
+                        "dp_size": 1,
+                        "tp_size": 1
+                    },
+                    "decode": {
+                        "dp_size": 1,
+                        "tp_size": 1
+                    }
+                }
+            },
+            {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": "kv_consumer",
+                "kv_connector_extra_config": {
+                    "lookup_rpc_port": "0",
+                    "backend": "mooncake",
+                    "consumer_is_to_load": true
+                }
+            }
+        ]
+    }
+}
+```
+
+On the decode node, the connector reports the pool part and the rest of the prompt as provided from outside. The `AscendStoreConnector` child loads the pool part as soon as the request has its blocks, while the prefill node is still computing. The `MooncakeConnectorV1` child then pulls only the remaining blocks. The request starts decoding once the pull is complete. Add `consumer_is_to_put: true` to store the pulled prefix in the KV pool as well.
+
+`AscendMPPDMultiConnector` has the following limits. It needs a model with one full-attention KV cache group. The `AscendStoreConnector` child has to load whole blocks synchronously, so `use_layerwise` and `load_async` are not supported. Outside these limits the connector behaves as `MultiConnector`.
+
 #### 2. Start proxy_server
 
 ```shell
