@@ -46,12 +46,38 @@ class TestPlanKVSources(unittest.TestCase):
         self.assertEqual(plan.transfer_tokens, 231)
         self.assertEqual(plan.external_tokens, 487)
 
+    def test_all_full_blocks_in_pool_leave_the_partial_block_to_pull(self):
+        plan = plan_kv_sources(0, 512, 615, BLOCK_SIZE)
+
+        assert plan is not None
+        self.assertEqual(plan.transfer_tokens, 103)
+        self.assertTrue(plan.loads_async)
+
     def test_whole_prompt_in_pool_pulls_nothing(self):
-        plan = plan_kv_sources(0, 512, 512, BLOCK_SIZE)
+        # The pool never reports the last prompt token, so a prompt that is
+        # fully in the pool yields one token less than its length.
+        plan = plan_kv_sources(0, 511, 512, BLOCK_SIZE)
+
+        assert plan is not None
+        self.assertEqual(plan.transfer_tokens, 0)
+        self.assertEqual(plan.external_tokens, 511)
+        self.assertFalse(plan.loads_async)
+
+    def test_pool_covering_all_but_the_last_token_pulls_nothing(self):
+        plan = plan_kv_sources(0, 384, 385, BLOCK_SIZE)
 
         assert plan is not None
         self.assertEqual(plan.transfer_tokens, 0)
         self.assertFalse(plan.loads_async)
+
+    def test_rest_of_the_prompt_includes_the_last_prompt_token(self):
+        plan = plan_kv_sources(0, 384, 615, BLOCK_SIZE)
+
+        assert plan is not None
+        self.assertEqual(plan.transfer_tokens, 231)
+
+    def test_pool_hit_claiming_the_last_prompt_token_is_rejected(self):
+        self.assertIsNone(plan_kv_sources(0, 512, 512, BLOCK_SIZE))
 
     def test_no_pool_hit_pulls_the_whole_prompt(self):
         plan = plan_kv_sources(128, 0, 615, BLOCK_SIZE)
@@ -59,14 +85,6 @@ class TestPlanKVSources(unittest.TestCase):
         assert plan is not None
         self.assertEqual(plan.pool_tokens, 0)
         self.assertEqual(plan.transfer_tokens, 487)
-
-    def test_last_prompt_token_is_not_reserved(self):
-        # The decoder starts from the token the prefiller sampled, so it needs
-        # the KV of every prompt token.
-        plan = plan_kv_sources(0, 384, 385, BLOCK_SIZE)
-
-        assert plan is not None
-        self.assertEqual(plan.transfer_tokens, 1)
 
     def test_pool_hit_off_the_block_boundary_is_rejected(self):
         self.assertIsNone(plan_kv_sources(0, 200, 615, BLOCK_SIZE))

@@ -26,8 +26,9 @@ class KVSourcePlan:
         [pool_end, prompt_tokens)   pulled from the prefiller
 
     The KV of the tokens before ``prefix_cache_tokens`` is already in the
-    decoder's prefix cache. ``pool_end`` is a multiple of the block size, so
-    the second range starts at a block boundary.
+    decoder's prefix cache. ``pool_end`` is a multiple of the block size
+    whenever something has to be pulled, so the second range starts at a
+    block boundary.
     """
 
     prefix_cache_tokens: int
@@ -67,15 +68,19 @@ def plan_kv_sources(
     """Split a prompt between the KV pool and the PD transfer.
 
     The pool is used first: its part is read while the prefiller is still
-    computing. Everything it does not cover, up to the end of the prompt, is
-    pulled from the prefiller. The decoder needs the KV of every prompt token
-    because it starts from the first token the prefiller sampled, so no token
-    is reserved for the decoder to compute.
+    computing. What it does not cover, up to the end of the prompt, is pulled
+    from the prefiller.
+
+    The decoder samples its first token from the last prompt token. vLLM
+    therefore makes the decoder compute that token itself once everything
+    else is loaded, and the pool reports at most ``prompt_tokens - 1`` tokens.
+    When the pool covers that much, nothing is pulled.
 
     Returns:
         The plan, or None when the numbers do not describe a split that the
-        transfer connector can express, for example a pool hit that does not
-        end on a block boundary.
+        transfer connector can express: a pool hit that claims the last prompt
+        token, or one that has to be followed by a pull but does not end on a
+        block boundary.
     """
     if block_size <= 0 or prompt_tokens <= 0:
         return None
@@ -85,13 +90,19 @@ def plan_kv_sources(
         return None
 
     pool_end = prefix_cache_tokens + pool_tokens
-    if pool_end > prompt_tokens or pool_end % block_size != 0:
+    if pool_end >= prompt_tokens:
         return None
+    if pool_end == prompt_tokens - 1:
+        transfer_tokens = 0
+    elif pool_end % block_size != 0:
+        return None
+    else:
+        transfer_tokens = prompt_tokens - pool_end
 
     return KVSourcePlan(
         prefix_cache_tokens=prefix_cache_tokens,
         pool_tokens=pool_tokens,
-        transfer_tokens=prompt_tokens - pool_end,
+        transfer_tokens=transfer_tokens,
         prompt_tokens=prompt_tokens,
     )
 

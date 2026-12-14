@@ -108,9 +108,9 @@ class TestLookup(unittest.TestCase):
         )
 
     def test_whole_prompt_in_pool_does_not_ask_for_a_transfer(self):
-        harness = _Harness(pool_tokens=512)
+        harness = _Harness(pool_tokens=511)
 
-        self.assertEqual(harness.lookup(_request(512)), (512, False))
+        self.assertEqual(harness.lookup(_request(512)), (511, False))
 
         harness.transfer.get_num_new_matched_tokens.assert_not_called()
 
@@ -202,14 +202,14 @@ class TestAllocate(unittest.TestCase):
         self.assertEqual(transfer_blocks.get_unhashed_block_ids_all_groups(), [[3, 4]])
 
     def test_whole_prompt_in_pool_tells_the_prefiller_nothing_is_pulled(self):
-        harness = _Harness(pool_tokens=512)
+        harness = _Harness(pool_tokens=511)
         request = _request(512)
         blocks = _Blocks(512, prefix_cached_tokens=0)
         harness.lookup(request)
 
-        harness.allocate(request, blocks, 512)
+        harness.allocate(request, blocks, 511)
 
-        harness.pool.update_state_after_alloc.assert_called_once_with(request, blocks, 512)
+        harness.pool.update_state_after_alloc.assert_called_once_with(request, blocks, 511)
         harness.transfer.update_state_after_alloc.assert_called_once_with(request, _EMPTY, 0)
 
     def test_no_pool_hit_gives_the_pool_nothing_to_load(self):
