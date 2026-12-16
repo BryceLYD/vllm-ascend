@@ -107,12 +107,34 @@ class TestLookup(unittest.TestCase):
             384,
         )
 
-    def test_whole_prompt_in_pool_does_not_ask_for_a_transfer(self):
+    def test_whole_prompt_in_pool_pulls_the_block_of_the_last_token(self):
         harness = _Harness(pool_tokens=511)
+        request = _request(512)
 
-        self.assertEqual(harness.lookup(_request(512)), (511, False))
+        self.assertEqual(harness.lookup(request), (512, True))
 
-        harness.transfer.get_num_new_matched_tokens.assert_not_called()
+        # The transfer child is told that the decoder holds all but the last
+        # token, so its pull starts at the block that holds that token.
+        harness.transfer.get_num_new_matched_tokens.assert_called_once_with(request, 511)
+        self.assertEqual(
+            harness.connector._plans,
+            {"req-1": KVSourcePlan(0, 511, 128, 512)},
+        )
+
+    def test_whole_prompt_in_pool_with_a_prefix_cache_hit_reports_each_token_once(self):
+        harness = _Harness(pool_tokens=383)
+        request = _request(512)
+
+        # The prefix cache holds 128 tokens, so vLLM can be told at most
+        # 512 - 128 = 384 external tokens. The pool part and the pulled
+        # block overlap in 127 tokens, but each token is reported once.
+        self.assertEqual(harness.lookup(request, num_computed_tokens=128), (384, True))
+
+        harness.transfer.get_num_new_matched_tokens.assert_called_once_with(request, 511)
+        self.assertEqual(
+            harness.connector._plans,
+            {"req-1": KVSourcePlan(128, 383, 128, 512)},
+        )
 
     def test_no_pool_hit_pulls_the_whole_prompt(self):
         harness = _Harness(pool_tokens=0)
@@ -201,16 +223,41 @@ class TestAllocate(unittest.TestCase):
         # Block 0 is in the prefix cache, blocks 1 and 2 hold the pool part.
         self.assertEqual(transfer_blocks.get_unhashed_block_ids_all_groups(), [[3, 4]])
 
-    def test_whole_prompt_in_pool_tells_the_prefiller_nothing_is_pulled(self):
+    def test_whole_prompt_in_pool_gives_the_transfer_the_block_of_the_last_token(self):
         harness = _Harness(pool_tokens=511)
         request = _request(512)
         blocks = _Blocks(512, prefix_cached_tokens=0)
         harness.lookup(request)
 
-        harness.allocate(request, blocks, 511)
+        harness.allocate(request, blocks, 512)
 
         harness.pool.update_state_after_alloc.assert_called_once_with(request, blocks, 511)
-        harness.transfer.update_state_after_alloc.assert_called_once_with(request, _EMPTY, 0)
+        harness.transfer.update_state_after_alloc.assert_called_once()
+        assert harness.transfer.update_state_after_alloc.call_args.args[0] is request
+        self.assertEqual(harness.transfer.update_state_after_alloc.call_args.args[2], 128)
+        # Blocks 0 to 2 hold the pool part. Block 3 is written by the pool and
+        # by the pull, and is where the pull starts.
+        transfer_blocks = harness.child_blocks(harness.transfer)
+        self.assertEqual(transfer_blocks.get_unhashed_block_ids_all_groups(), [[3]])
+        self.assertEqual(transfer_blocks.get_block_ids(), blocks.get_block_ids())
+
+    def test_whole_prompt_in_pool_with_a_prefix_cache_hit_allocates_each_token_once(self):
+        harness = _Harness(pool_tokens=383)
+        request = _request(512)
+        blocks = _Blocks(512, prefix_cached_tokens=128)
+        harness.lookup(request, num_computed_tokens=128)
+
+        # vLLM allocated 384 external tokens: the 512-token prompt minus the
+        # 128 prefix-cached tokens, although pool and pull together move 511.
+        harness.allocate(request, blocks, 384)
+
+        harness.pool.update_state_after_alloc.assert_called_once_with(request, blocks, 383)
+        harness.transfer.update_state_after_alloc.assert_called_once()
+        self.assertEqual(harness.transfer.update_state_after_alloc.call_args.args[2], 128)
+        # Block 0 is in the prefix cache, blocks 1 and 2 hold the pool part.
+        # Block 3 holds the last token: the pull takes the whole block.
+        transfer_blocks = harness.child_blocks(harness.transfer)
+        self.assertEqual(transfer_blocks.get_unhashed_block_ids_all_groups(), [[3]])
 
     def test_no_pool_hit_gives_the_pool_nothing_to_load(self):
         harness = _Harness(pool_tokens=0)

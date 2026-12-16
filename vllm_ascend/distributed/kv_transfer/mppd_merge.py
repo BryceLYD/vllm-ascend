@@ -22,13 +22,20 @@ class KVSourcePlan:
 
     Token positions are counted from the start of the prompt::
 
-        [0, pool_end)               loaded from the KV pool
-        [pool_end, prompt_tokens)   pulled from the prefiller
+        [0, pool_end)                    loaded from the KV pool
+        [transfer_start, prompt_tokens)  pulled from the prefiller
 
     The KV of the tokens before ``prefix_cache_tokens`` is already in the
-    decoder's prefix cache. ``pool_end`` is a multiple of the block size
-    whenever something has to be pulled, so the second range starts at a
-    block boundary.
+    decoder's prefix cache. ``transfer_start`` is ``pool_end`` rounded down
+    to a block boundary, so the transfer connector can pair the prefiller's
+    blocks with the decoder's.
+
+    The two ranges overlap when the pool holds the whole prompt but its last
+    token. The pull then takes the whole block that holds that token. The
+    pool and the pull write that block with the same KV. vLLM is told each
+    token once: it counts the prefix cache and the external tokens together,
+    so it is told the part of the prompt the prefix cache does not cover,
+    not the sum of the two ranges.
     """
 
     prefix_cache_tokens: int
@@ -45,13 +52,28 @@ class KVSourcePlan:
 
     @property
     def pool_end(self) -> int:
-        """First token position whose KV has to come over the PD transfer."""
+        """First token position past the part loaded from the KV pool."""
         return self.prefix_cache_tokens + self.pool_tokens
 
     @property
+    def transfer_start(self) -> int:
+        """First token position whose KV is pulled from the prefiller."""
+        return self.prompt_tokens - self.transfer_tokens
+
+    @property
     def external_tokens(self) -> int:
-        """Tokens reported to vLLM as provided from outside the engine."""
-        return self.pool_tokens + self.transfer_tokens
+        """Tokens reported to vLLM as provided from outside the engine.
+
+        vLLM counts the prefix cache and the external tokens together and
+        cannot be told more tokens than the prompt has. This is therefore
+        the part of the prompt the prefix cache does not cover. It is the
+        union of the pool part and the pulled part: without an overlap the
+        two parts add up to it, with one the smaller bound applies.
+        """
+        return min(
+            self.pool_tokens + self.transfer_tokens,
+            self.prompt_tokens - self.prefix_cache_tokens,
+        )
 
     @property
     def loads_async(self) -> bool:
@@ -74,13 +96,21 @@ def plan_kv_sources(
     The decoder samples its first token from the last prompt token. vLLM
     therefore makes the decoder compute that token itself once everything
     else is loaded, and the pool reports at most ``prompt_tokens - 1`` tokens.
-    When the pool covers that much, nothing is pulled.
+    When the pool covers that much, the pull takes the block that holds the
+    last token.
+
+    The pull always has at least one block, also when the decoder needs no KV
+    from the prefiller. The prefiller keeps the blocks of a request until the
+    decoder's transfer connector confirms the pull, so a request without a
+    pull would hold them until the prefiller's timeout. And the transfer
+    connector cannot register a request that has no block to pull: its
+    workers fail on the empty block list.
 
     Returns:
         The plan, or None when the numbers do not describe a split that the
-        transfer connector can express: a pool hit that claims the last prompt
-        token, or one that has to be followed by a pull but does not end on a
-        block boundary.
+        transfer connector can express: a pool hit that claims the last
+        prompt token, or one that ends neither on a block boundary nor one
+        token before the end of the prompt.
     """
     if block_size <= 0 or prompt_tokens <= 0:
         return None
@@ -92,17 +122,17 @@ def plan_kv_sources(
     pool_end = prefix_cache_tokens + pool_tokens
     if pool_end >= prompt_tokens:
         return None
-    if pool_end == prompt_tokens - 1:
-        transfer_tokens = 0
-    elif pool_end % block_size != 0:
+
+    # The pull starts at the block boundary at or before the end of the pool
+    # part. The transfer connector can only skip whole blocks.
+    transfer_start = pool_end - pool_end % block_size
+    if pool_end != transfer_start and pool_end != prompt_tokens - 1:
         return None
-    else:
-        transfer_tokens = prompt_tokens - pool_end
 
     return KVSourcePlan(
         prefix_cache_tokens=prefix_cache_tokens,
         pool_tokens=pool_tokens,
-        transfer_tokens=transfer_tokens,
+        transfer_tokens=prompt_tokens - transfer_start,
         prompt_tokens=prompt_tokens,
     )
 

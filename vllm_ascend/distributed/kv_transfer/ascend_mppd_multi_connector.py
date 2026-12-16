@@ -127,12 +127,11 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         self._plans[request.request_id] = plan
 
         assert self._transfer is not None
-        if plan.loads_async:
-            # The transfer connector pairs the decoder's free blocks with the
-            # prefiller's blocks that follow the tokens it is told the decoder
-            # already holds. Counting the pool part as held makes the pull
-            # start after it.
-            self._transfer.get_num_new_matched_tokens(request, plan.pool_end)
+        # The transfer connector pairs the decoder's free blocks with the
+        # prefiller's blocks that follow the tokens it is told the decoder
+        # already holds. Counting the pool part as held makes the pull
+        # start at the block the pool part ends in.
+        self._transfer.get_num_new_matched_tokens(request, plan.pool_end)
         return plan.external_tokens, plan.loads_async
 
     def update_state_after_alloc(self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int):
@@ -155,16 +154,14 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
             plan.pool_tokens,
         )
 
-        if plan.loads_async:
-            # Leave the pool-backed blocks out, so the pulled KV lands behind them.
-            self._transfer.update_state_after_alloc(
-                request,
-                TailBlocksView(blocks, plan.pool_tokens // self._block_size),
-                plan.transfer_tokens,
-            )
-        else:
-            # Nothing to pull. The transfer child only tells the prefiller so.
-            self._transfer.update_state_after_alloc(request, blocks.new_empty(), 0)
+        # Leave the pool-backed blocks out, so the pulled KV lands in the
+        # blocks behind them. When the pool part ends inside a block, the
+        # pull takes that whole block, so it is left in the view.
+        self._transfer.update_state_after_alloc(
+            request,
+            TailBlocksView(blocks, plan.pool_tokens // self._block_size),
+            plan.transfer_tokens,
+        )
 
     def request_finished_all_groups(
         self,
