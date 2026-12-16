@@ -105,6 +105,28 @@
 # the proxy will wait and try until the instances to be started
 # or exceeding the number of attempts
 #
+# Step 6: Send Both Legs at Once (Optional)
+# -----------------------------------------
+# By default the proxy waits for the prefiller's response before it sends the
+# request to the decoder. With --concurrent it sends both at once. The decoder
+# then loads the part it finds in its KV pool while the prefiller computes, and
+# pulls the rest once the prefiller has finished. This needs both servers to
+# run MooncakeConnectorV1, the prefiller to have a fixed engine_id, and one
+# prefiller:
+#
+#   python load_balance_proxy_server_example.py \
+#     --port 9000 \
+#     --prefiller-hosts 127.0.0.1 --prefiller-ports 8100 \
+#     --decoder-hosts 127.0.0.1 --decoder-ports 8200 \
+#     --concurrent \
+#     --prefiller-kv-port 20001 \
+#     --prefiller-engine-id prefill
+#
+# --prefiller-kv-port is the kv_port of the prefiller's connector and
+# --prefiller-engine-id the engine_id in its kv-transfer-config. On the
+# decoder, set kv_load_failure_policy to recompute if a request should be
+# computed locally when the prefiller does not answer in time.
+#
 # Notes:
 # - You can scale the number of prefiller and decoder servers as needed.
 # - The proxy will round-robin requests to balance load.
@@ -161,6 +183,9 @@ class InstanceInfo:
     decoder_score: float
     decoder_host: str
     decoder_port: int
+    # With --concurrent, the prefill leg is sent in the background and the
+    # decode leg does not wait for its response.
+    prefill_task: "asyncio.Task[httpx.Response] | None" = None
 
 
 TAINT_PRIORITY = 1e15
@@ -673,7 +698,28 @@ def parse_args() -> argparse.Namespace:
         choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
         help="Log level for the proxy server.",
     )
+    parser.add_argument(
+        "--concurrent",
+        action="store_true",
+        help="Send the prefill and the decode legs at the same time instead of waiting for the "
+        "prefiller's response. The decoder then loads its part from the KV pool while the "
+        "prefiller computes, and pulls the rest once the prefiller has finished.",
+    )
+    parser.add_argument(
+        "--prefiller-kv-port",
+        type=int,
+        default=None,
+        help="The kv_port of the prefiller's MooncakeConnectorV1. Required with --concurrent.",
+    )
+    parser.add_argument(
+        "--prefiller-engine-id",
+        type=str,
+        default=None,
+        help="The engine_id set in the prefiller's kv-transfer-config. Required with --concurrent.",
+    )
     args = parser.parse_args()
+    if args.concurrent and (args.prefiller_kv_port is None or args.prefiller_engine_id is None):
+        raise ValueError("--concurrent needs --prefiller-kv-port and --prefiller-engine-id")
     if len(args.prefiller_hosts) != len(args.prefiller_ports):
         raise ValueError("Number of prefiller hosts must match number of prefiller ports")
     if len(args.decoder_hosts) != len(args.decoder_ports):
@@ -806,6 +852,62 @@ def build_prefill_request(req_data: dict) -> dict:
     return payload
 
 
+def build_decode_transfer_params(prefiller_host: str, request_id: str) -> dict:
+    """What the decode request carries when both legs are sent at the same time.
+
+    The prefiller is still computing, so its block ids are not known yet. The
+    connector on the decoder asks the prefiller for them once the request has
+    finished there. Both legs carry the same X-Request-Id, which vLLM uses as
+    the request id, so the decoder knows the request's id on the prefiller.
+    """
+    args = get_global_args()
+    return {
+        "do_remote_prefill": True,
+        "do_remote_decode": False,
+        "remote_engine_id": args.prefiller_engine_id,
+        "remote_host": prefiller_host,
+        "remote_port": args.prefiller_kv_port,
+        "remote_request_id": request_id,
+    }
+
+
+async def stop_if_prefill_fails(stream, prefill_task: "asyncio.Task[httpx.Response] | None"):
+    """Pass the decoder's chunks through, but stop as soon as the prefill leg fails.
+
+    With both legs sent at once, the decoder waits for the prefiller. If the
+    prefill leg fails, the decoder's request would only end when its own wait
+    runs out. Closing the stream makes vLLM abort the request on the decoder.
+    """
+    if prefill_task is None:
+        async for chunk in stream:
+            yield chunk
+        return
+
+    chunks = stream.__aiter__()
+    pending: asyncio.Future | None = None
+    while True:
+        if prefill_task is not None and prefill_task.done():
+            error = prefill_task.exception()
+            if error is not None:
+                if pending is not None:
+                    pending.cancel()
+                raise error
+            # The prefill leg ended normally. There is nothing left to watch.
+            prefill_task = None
+        if pending is not None and pending.done():
+            try:
+                chunk = pending.result()
+            except StopAsyncIteration:
+                return
+            pending = None
+            yield chunk
+            continue
+        if pending is None:
+            pending = asyncio.ensure_future(chunks.__anext__())
+        watchers = {pending} if prefill_task is None else {pending, prefill_task}
+        await asyncio.wait(watchers, return_when=asyncio.FIRST_COMPLETED)
+
+
 async def send_request_to_service(
     client: httpx.AsyncClient,
     endpoint: str,
@@ -909,28 +1011,50 @@ async def assign_instances(
     prefiller = await runtime.schedule(pick_prefill, prefiller_score)
     prefiller_key = prefiller["key"]
 
-    try:
-        response = await send_request_to_service(
-            await runtime.get_client(ServerRole.PREFILL, prefiller_key),
-            api,
-            req_data,
-            request_id,
-            max_retries=args.max_retries,
-            base_delay=args.retry_delay,
+    prefill_task: asyncio.Task[httpx.Response] | None = None
+    if args.concurrent:
+        # Both legs go out now. The decoder's connector asks the prefiller for
+        # its block ids once the request has finished there.
+        prefill_task = asyncio.create_task(
+            send_request_to_service(
+                await runtime.get_client(ServerRole.PREFILL, prefiller_key),
+                api,
+                req_data,
+                request_id,
+                max_retries=args.max_retries,
+                base_delay=args.retry_delay,
+            )
         )
-    except Exception:
-        await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
-        raise
+    else:
+        try:
+            response = await send_request_to_service(
+                await runtime.get_client(ServerRole.PREFILL, prefiller_key),
+                api,
+                req_data,
+                request_id,
+                max_retries=args.max_retries,
+                base_delay=args.retry_delay,
+            )
+        except Exception:
+            await _abort_prefill_selection(
+                runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request
+            )
+            raise
 
-    kv_transfer_params = response.json().get("kv_transfer_params", {})
-    if kv_transfer_params:
-        req_data["kv_transfer_params"] = kv_transfer_params
+        kv_transfer_params = response.json().get("kv_transfer_params", {})
+        if kv_transfer_params:
+            req_data["kv_transfer_params"] = kv_transfer_params
 
     try:
         decoder = await runtime.schedule("pick_decoder", decoder_score)
     except Exception:
+        if prefill_task is not None:
+            prefill_task.cancel()
         await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
         raise
+
+    if prefill_task is not None:
+        req_data["kv_transfer_params"] = build_decode_transfer_params(prefiller["host"], request_id)
 
     prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
     decoder_client = await runtime.get_client(ServerRole.DECODE, decoder["key"])
@@ -943,6 +1067,7 @@ async def assign_instances(
         decoder_score=decoder_score,
         decoder_host=decoder["host"],
         decoder_port=decoder["port"],
+        prefill_task=prefill_task,
     )
 
 
@@ -1000,13 +1125,16 @@ async def handle_completions_impl(api: str, request: Request):
                 while retry:
                     retry = False
                     decoder_client = await runtime.get_client(ServerRole.DECODE, instance_info.decoder_key)
-                    async for chunk in stream_service_response_with_retry(
-                        decoder_client,
-                        api,
-                        req_data,
-                        request_id=instance_info.request_id,
-                        max_retries=args.max_retries,
-                        base_delay=args.retry_delay,
+                    async for chunk in stop_if_prefill_fails(
+                        stream_service_response_with_retry(
+                            decoder_client,
+                            api,
+                            req_data,
+                            request_id=instance_info.request_id,
+                            max_retries=args.max_retries,
+                            base_delay=args.retry_delay,
+                        ),
+                        instance_info.prefill_task,
                     ):
                         if not released_kv and chunk:
                             await release_prefill_kv_once()
@@ -1080,6 +1208,11 @@ async def handle_completions_impl(api: str, request: Request):
                     instance_info.request_id,
                 )
             finally:
+                prefill_task = instance_info.prefill_task
+                if prefill_task is not None:
+                    # Nothing waits for the prefill leg any more.
+                    prefill_task.cancel()
+                    await asyncio.gather(prefill_task, return_exceptions=True)
                 await _finish_instance(runtime, instance_info, release_prefill_kv=not released_kv)
                 released_kv = True
                 request_released = True

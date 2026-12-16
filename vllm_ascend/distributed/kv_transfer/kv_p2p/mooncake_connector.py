@@ -11,7 +11,7 @@ import struct
 import threading
 import time
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -57,6 +57,19 @@ from vllm.v1.request import RequestStatus
 
 from vllm_ascend import envs as ascend_envs
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
+from vllm_ascend.distributed.kv_transfer.kv_p2p.concurrent_pull import (
+    DEFAULT_WAIT_PREFILL_TIMEOUT,
+    QUERY_READY_MSG,
+    WAIT_PREFILL_POLL_INTERVAL,
+    FinishedPull,
+    PendingPull,
+    ReadyPoller,
+    make_not_ready_reply,
+    make_query,
+    make_ready_reply,
+    parse_ready_reply,
+    pull_is_identified,
+)
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
@@ -112,7 +125,8 @@ class ReqMeta:
     local_block_ids: BlockIds
     num_external_tokens: int
     num_computed_tokens: int
-    remote_block_ids: BlockIds
+    remote_block_ids: BlockIds | None
+    """The prefiller's blocks. None when it has not finished the request yet."""
 
     remote_host: str
     remote_port: int
@@ -175,9 +189,30 @@ class KVCacheTaskTracker:
         # be force-freed.
         self.delayed_free_requests: OrderedDict[str, float] = OrderedDict()
         self.reqs_to_process: set[str] = set()
+        # Prefiller only. The blocks of the requests that have finished and
+        # wait for the decoder's done signal. A decoder that pulls a request
+        # before it has finished asks about them.
+        self.finished_pulls: dict[str, FinishedPull] = {}
 
     def add_req_to_process(self, request_id: str):
         self.reqs_to_process.add(request_id)
+
+    def add_finished_pull(self, request_id: str, finished: FinishedPull | None) -> None:
+        """Remember the blocks of a request that has finished on the prefiller.
+
+        Only kept while the request waits for the decoder's done signal. A
+        decoder that is told about the blocks can therefore be sure that its
+        done signal will be accepted.
+        """
+        if finished is None:
+            return
+        with self.done_task_lock:
+            if request_id in self.reqs_to_process:
+                self.finished_pulls[request_id] = finished
+
+    def get_finished_pull(self, request_id: str) -> FinishedPull | None:
+        with self.done_task_lock:
+            return self.finished_pulls.get(request_id)
 
     def add_not_transfer_request(self, request_id: str):
         with self.done_task_lock:
@@ -190,6 +225,7 @@ class KVCacheTaskTracker:
                 self.finished_requests.add(request_id)
                 self.reqs_to_process.discard(request_id)
                 self.delayed_free_requests.pop(request_id, None)
+                self.finished_pulls.pop(request_id, None)
             else:
                 logger.warning(
                     "MooncakeConnector finish req not in reqs to process. "
@@ -229,6 +265,7 @@ class KVCacheTaskTracker:
             if current_time - delay_start_time > envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT:
                 self.delayed_free_requests.popitem(last=False)
                 self.reqs_to_process.discard(request_id)
+                self.finished_pulls.pop(request_id, None)
                 expired_requests.add(request_id)
                 logger.error(
                     "Force freed expired request: %s. "
@@ -287,6 +324,9 @@ class KVCacheSendingThread(threading.Thread):
 
     def add_delayed_request(self, request_id: str, delay_start_time: float):
         return self.task_tracker.add_delayed_request(request_id, delay_start_time)
+
+    def add_finished_pull(self, request_id: str, finished: FinishedPull | None) -> None:
+        self.task_tracker.add_finished_pull(request_id, finished)
 
     def run(self):
         """Run the thread to handle KV cache transfer requests."""
@@ -359,6 +399,17 @@ class KVCacheSendingThread(threading.Thread):
                 msg = decoder.decode(payload[0])
                 if msg[0] == GET_META_MSG:
                     sock.send_multipart((identity, b"", encoded_data))
+                elif msg[0] == QUERY_READY_MSG:
+                    # A decoder that received its request before this one
+                    # finished asks whether the blocks are ready. It keeps
+                    # asking until they are, then pulls them.
+                    request_id = msg[1]
+                    finished = self.task_tracker.get_finished_pull(request_id)
+                    if finished is None:
+                        reply = make_not_ready_reply(request_id)
+                    else:
+                        reply = make_ready_reply(request_id, finished[0], finished[1])
+                    sock.send_multipart((identity, b"", reply))
                 elif msg[0] == DONE_RECVING_MSG:
                     logger.debug("Got DONE_RECVING_MSG for request %s", msg[1])
                     request_id = msg[1]
@@ -536,6 +587,15 @@ class KVCacheRecvingThread(threading.Thread):
         self.invalid_block_ids: set[int] = set()
         self.failed_recv_requests_lock = threading.Lock()
 
+        # Pulls that wait for the prefiller to finish the request. They are
+        # asked about from a thread of their own.
+        self.ready_poller = ReadyPoller(WAIT_PREFILL_POLL_INTERVAL)
+        self.pending_lock = threading.Lock()
+        self.pending_wakeup = threading.Event()
+        self.poll_thread: threading.Thread | None = None
+        self._on_ready: dict[str, Callable[[PendingPull], None]] = {}
+        self.wait_prefill_timeout = DEFAULT_WAIT_PREFILL_TIMEOUT
+
         self.num_draft_layers = 0
         if self.vllm_config.speculative_config is not None:
             if self.vllm_config.speculative_config.method == "mtp":
@@ -618,6 +678,87 @@ class KVCacheRecvingThread(threading.Thread):
     def _clear_failed_recv_request(self, request_id: str) -> None:
         with self.failed_recv_requests_lock:
             self.failed_recv_requests.discard(request_id)
+
+    def add_pending_request(self, pull: PendingPull, on_ready: Callable[[PendingPull], None]) -> None:
+        """Pull a request once the prefiller has finished it.
+
+        The prefiller is asked from a thread of its own, so that a request
+        waiting for a long prefill does not hold up the pulls behind it.
+        """
+        with self.pending_lock:
+            self.ready_poller.add(pull)
+            self._on_ready[pull.request_id] = on_ready
+            if self.poll_thread is None:
+                self.poll_thread = threading.Thread(
+                    target=self._poll_pending_pulls, name="KVCacheReadyPoller", daemon=True
+                )
+                self.poll_thread.start()
+        self.pending_wakeup.set()
+
+    def _poll_pending_pulls(self) -> None:
+        """Ask the prefiller about the pending pulls until each is ready or has waited too long."""
+        while True:
+            self.pending_wakeup.wait(timeout=WAIT_PREFILL_POLL_INTERVAL)
+            self.pending_wakeup.clear()
+            now = time.monotonic()
+            with self.pending_lock:
+                due = self.ready_poller.due(now)
+            for pull in due:
+                # The query waits for the prefiller's answer. It is made
+                # outside the lock so that new pulls can be registered meanwhile.
+                finished = self._query_ready(pull)
+                with self.pending_lock:
+                    result = self.ready_poller.record(pull, finished, now)
+                    on_ready = self._on_ready.pop(pull.request_id, None) if result is not None else None
+                if result is None:
+                    continue
+                if result.finished is None:
+                    self._fail_pending_pull(result.pull)
+                    continue
+                pull.meta.remote_block_ids = result.finished[0]
+                pull.meta.num_prompt_blocks = result.finished[1]
+                if on_ready is not None:
+                    on_ready(result.pull)
+
+    def _query_ready(self, pull: PendingPull) -> FinishedPull | None:
+        """Ask the prefiller whether a request has finished.
+
+        Returns None while it has not, and when the prefiller cannot be asked.
+        """
+        label = f"{pull.remote_host}:{pull.handshake_port}"
+        sock: zmq.Socket | None = None  # type: ignore
+        try:
+            sock = self._get_remote_socket(pull.remote_host, pull.handshake_port)
+            ensure_zmq_send(sock, make_query(pull.remote_request_id), label, max_retries=1)
+            finished, _, block_ids, num_prompt_blocks = parse_ready_reply(ensure_zmq_recv(sock, label, max_retries=1))
+            if finished and block_ids is not None:
+                return block_ids, num_prompt_blocks
+            return None
+        except Exception as e:
+            # A request socket cannot be used again after a failed exchange.
+            if sock is not None:
+                sock.close()
+                sock = None
+            logger.debug("Could not ask %s about request %s. error=%s", label, pull.remote_request_id, e)
+            return None
+        finally:
+            if sock is not None:
+                self._return_remote_socket(sock, pull.remote_host, pull.handshake_port)
+
+    def _fail_pending_pull(self, pull: PendingPull) -> None:
+        logger.error(
+            "Giving up waiting for request %s on the prefiller after %.1f s. "
+            "remote_request_id=%s, remote=%s:%d. Its blocks are reported as failed to load.",
+            pull.request_id,
+            pull.deadline - pull.started_at,
+            pull.remote_request_id,
+            pull.remote_host,
+            pull.handshake_port,
+        )
+        self._mark_failed_recv_request(pull.request_id, pull.local_block_ids)
+        # Report the request like a transfer that failed, so that vLLM
+        # handles the blocks that could not be loaded.
+        self.task_tracker.update_done_task_count(pull.request_id)
 
     def run(self):
         """Run the thread to handle KV cache transfer requests."""
@@ -1477,6 +1618,9 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         self.requests: dict[str, ReqMeta] = {}
         self.requests_to_send: dict[str, float] = {}
         self.reqs_in_batch: set[str] = set()
+        # Prefiller only. The blocks of the requests that finished in the
+        # step this metadata is built for, for decoders that ask about them.
+        self.requests_finished: dict[str, FinishedPull] = {}
 
     def add_new_req(
         self,
@@ -1490,7 +1634,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             local_block_ids=local_block_ids,
             num_external_tokens=num_external_tokens,
             num_computed_tokens=kv_transfer_params.get("num_computed_tokens", 0),
-            remote_block_ids=kv_transfer_params["remote_block_ids"],
+            remote_block_ids=kv_transfer_params.get("remote_block_ids"),
             remote_engine_id=kv_transfer_params["remote_engine_id"],
             remote_request_id=kv_transfer_params["remote_request_id"],
             remote_host=kv_transfer_params["remote_host"],
@@ -1660,6 +1804,7 @@ class MooncakeConnectorScheduler:
         # the scheduler. Used to make metadata passed to Worker.
         self._reqs_need_recv: dict[str, tuple[Request, BlockIds, BlockIds, int]] = {}
         self._reqs_need_send: dict[str, float] = {}
+        self._reqs_finished: dict[str, FinishedPull] = {}
         self._reqs_in_batch: set[str] = set()
 
         # master-slave meta information for cross-nodes
@@ -1832,19 +1977,22 @@ class MooncakeConnectorScheduler:
         if params is not None and (params.get("do_remote_prefill", False) or params.get("do_remote_decode", False)):
             self._reqs_in_batch.add(request.request_id)
         if params is not None and params.get("do_remote_prefill"):
-            if params.get("remote_block_ids"):
-                if all(p in params for p in ("remote_engine_id", "remote_host", "remote_port", "remote_request_id")):
-                    local_block_ids = blocks.get_unhashed_block_ids_all_groups() if num_external_tokens > 0 else []
-                    local_full_block_ids = blocks.get_block_ids() if num_external_tokens > 0 else tuple()
-                    # Get unhashed blocks to pull from remote.
-                    self._reqs_need_recv[request.request_id] = (
-                        request,
-                        local_block_ids,
-                        local_full_block_ids,
-                        num_external_tokens,
-                    )
-                else:
-                    logger.warning("Got invalid KVTransferParams. params=%s. ", params)
+            if pull_is_identified(params):
+                # The params say which prefiller request the KV comes from.
+                # A proxy that waits for the prefiller also passes its block
+                # ids. One that sends both legs at once cannot: the prefiller
+                # is still computing. The worker then waits for the blocks.
+                local_block_ids = blocks.get_unhashed_block_ids_all_groups() if num_external_tokens > 0 else []
+                local_full_block_ids = blocks.get_block_ids() if num_external_tokens > 0 else tuple()
+                # Get unhashed blocks to pull from remote.
+                self._reqs_need_recv[request.request_id] = (
+                    request,
+                    local_block_ids,
+                    local_full_block_ids,
+                    num_external_tokens,
+                )
+            elif params.get("remote_block_ids"):
+                logger.warning("Got invalid KVTransferParams. params=%s. ", params)
             else:
                 assert num_external_tokens == 0
             # Only trigger 1 KV transfer per request.
@@ -1874,6 +2022,8 @@ class MooncakeConnectorScheduler:
         self._reqs_need_recv.clear()
         meta.requests_to_send = self._reqs_need_send
         self._reqs_need_send = {}
+        meta.requests_finished = self._reqs_finished
+        self._reqs_finished = {}
         meta.reqs_in_batch = self._reqs_in_batch
         self._reqs_in_batch = set()
 
@@ -1909,6 +2059,8 @@ class MooncakeConnectorScheduler:
         if delay_free_blocks:
             logger.info("Delaying free of %d blocks for request %s", sum(computed_block_lens), request.request_id)
             self._reqs_need_send[request.request_id] = time.time()
+            # Decoders that pull before the request finishes here ask for these.
+            self._reqs_finished[request.request_id] = (computed_block_ids, num_prompt_blocks)
 
         return delay_free_blocks, dict(
             do_remote_prefill=True,
@@ -2459,6 +2611,11 @@ class MooncakeConnectorWorker:
                 self._prefill_pp_layer_partition,
                 self.kv_group2layeridx,
                 self.block_size_scale,
+            )
+            self.kv_recv_thread.wait_prefill_timeout = float(
+                self.vllm_config.kv_transfer_config.kv_connector_extra_config.get(
+                    "wait_prefill_timeout", DEFAULT_WAIT_PREFILL_TIMEOUT
+                )
             )
             self.kv_recv_thread.start()
         start_wait_time = time.time()
@@ -3382,87 +3539,12 @@ class MooncakeConnectorWorker:
                 self.kv_recv_thread.task_tracker.add_req_to_process(req_id)
 
         for req_id, meta in metadata.requests.items():
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug(
-                    "start_load_kv for request %s from remote engine %s. "
-                    "Num local_block_ids: %s. Num remote_block_ids: %s. ",
-                    req_id,
-                    meta.remote_engine_id,
-                    len(meta.local_block_ids),
-                    len(meta.remote_block_ids),
-                )
-
-            remote_req_id = meta.remote_request_id
-            prefill_tp_size: int = meta.remote_ptp_size if meta.remote_ptp_size is not None else self._prefill_tp_size
-            (
-                local_block_ids_replicate_k,
-                remote_block_ids_replicate_k,
-            ) = self._get_sfa_replicate_k_block_ids(meta)
-
-            (
-                remote_handshake_port_list,
-                local_block_ids_list,
-                remote_block_ids_list,
-            ) = self._get_kv_split_metadata(remote_req_id, meta)
-            has_replicate_k_blocks = any(local_block_ids_replicate_k) and any(remote_block_ids_replicate_k)
-            remote_transfer_ports = [port for remote_ports in remote_handshake_port_list for port in remote_ports]
-            if has_replicate_k_blocks and not remote_transfer_ports:
-                raise AssertionError("SFA replicate-K requires at least one normal KV transfer port.")
-            replicate_k_transfer_port = remote_transfer_ports[0] if has_replicate_k_blocks else None
-            group_pulls_list = self._get_group_pulls_metadata(
-                remote_req_id,
-                remote_handshake_port_list,
-                prefill_tp_size,
-                meta.remote_port,
-                meta.remote_pcp_size,
-                meta.remote_dcp_size,
-            )
-
-            for pcp_dcp_rank, remote_ports in enumerate(remote_handshake_port_list):
-                for remote_tp_offset, remote_handshake_port in enumerate(remote_ports):
-                    assert self.kv_recv_thread is not None
-                    remote_host, remote_engine_id = self._get_remote_host_info_by_port(
-                        meta.remote_port,
-                        remote_handshake_port,
-                        meta.remote_host,
-                        meta.remote_engine_id,
-                        meta.remote_multi_nodes_meta_mapping,
-                    )
-                    remote_port_send_num = (
-                        self.remote_port_send_num[meta.remote_engine_id]
-                        if meta.remote_pcp_size * meta.remote_dcp_size > 1
-                        else None
-                    )
-                    local_block_ids_replicate_k_for_port = (
-                        local_block_ids_replicate_k
-                        if replicate_k_transfer_port is not None and remote_handshake_port == replicate_k_transfer_port
-                        else None
-                    )
-                    remote_block_ids_replicate_k_for_port = (
-                        remote_block_ids_replicate_k
-                        if replicate_k_transfer_port is not None and remote_handshake_port == replicate_k_transfer_port
-                        else None
-                    )
-                    self.kv_recv_thread.add_request(
-                        request_id=req_id,
-                        remote_request_id=remote_req_id,
-                        local_block_ids=local_block_ids_list[pcp_dcp_rank],
-                        remote_block_ids=remote_block_ids_list[pcp_dcp_rank],
-                        group_pulls=group_pulls_list[pcp_dcp_rank][remote_tp_offset],
-                        remote_engine_id=remote_engine_id,
-                        remote_host=remote_host,
-                        remote_handshake_port=remote_handshake_port,
-                        remote_port_send_num=remote_port_send_num,
-                        num_computed_tokens=meta.num_computed_tokens,
-                        all_task_done=(
-                            pcp_dcp_rank == len(remote_handshake_port_list) - 1
-                            and remote_tp_offset == len(remote_ports) - 1
-                        ),
-                        shard_idx=pcp_dcp_rank,
-                        remote_block_size=meta.remote_block_size,
-                        local_block_ids_replicate_k=local_block_ids_replicate_k_for_port,
-                        remote_block_ids_replicate_k=remote_block_ids_replicate_k_for_port,
-                    )
+            if meta.remote_block_ids is None:
+                # The prefiller is still computing this request. The pull
+                # starts once it has finished.
+                self._wait_for_prefill(req_id, meta)
+                continue
+            self._start_pull(req_id, meta)
 
         if self.kv_send_thread is not None and self.pcp_size * self.dcp_size == 1:
             for req_id, delay_start_time in metadata.requests_to_send.items():
@@ -3470,10 +3552,133 @@ class MooncakeConnectorWorker:
                     self.kv_send_thread.add_delayed_request(req_id, delay_start_time)
                 else:
                     self.kv_send_thread.add_not_transfer_request(req_id)
+                self.kv_send_thread.add_finished_pull(req_id, metadata.requests_finished.get(req_id))
 
         if self.kv_send_thread is not None and self.pcp_size * self.dcp_size > 1:
             for req_id, delay_start_time in metadata.requests_to_send.items():
-                self.kv_send_thread.add_delayed_request(req_id, delay_start_time)
+                self.kv_send_thread.add_delayed_request(req_id)
+                self.kv_send_thread.add_finished_pull(req_id, metadata.requests_finished.get(req_id))
+
+    def _start_pull(self, req_id: str, meta: ReqMeta) -> None:
+        """Hand the pull of one request to the receiving thread."""
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "start_load_kv for request %s from remote engine %s. "
+                "Num local_block_ids: %s. Num remote_block_ids: %s. ",
+                req_id,
+                meta.remote_engine_id,
+                len(meta.local_block_ids),
+                len(meta.remote_block_ids),
+            )
+
+        remote_req_id = meta.remote_request_id
+        prefill_tp_size: int = meta.remote_ptp_size if meta.remote_ptp_size is not None else self._prefill_tp_size
+        (
+            local_block_ids_replicate_k,
+            remote_block_ids_replicate_k,
+        ) = self._get_sfa_replicate_k_block_ids(meta)
+
+        (
+            remote_handshake_port_list,
+            local_block_ids_list,
+            remote_block_ids_list,
+        ) = self._get_kv_split_metadata(remote_req_id, meta)
+        has_replicate_k_blocks = any(local_block_ids_replicate_k) and any(remote_block_ids_replicate_k)
+        remote_transfer_ports = [port for remote_ports in remote_handshake_port_list for port in remote_ports]
+        if has_replicate_k_blocks and not remote_transfer_ports:
+            raise AssertionError("SFA replicate-K requires at least one normal KV transfer port.")
+        replicate_k_transfer_port = remote_transfer_ports[0] if has_replicate_k_blocks else None
+        group_pulls_list = self._get_group_pulls_metadata(
+            remote_req_id,
+            remote_handshake_port_list,
+            prefill_tp_size,
+            meta.remote_port,
+            meta.remote_pcp_size,
+            meta.remote_dcp_size,
+        )
+
+        for pcp_dcp_rank, remote_ports in enumerate(remote_handshake_port_list):
+            for remote_tp_offset, remote_handshake_port in enumerate(remote_ports):
+                assert self.kv_recv_thread is not None
+                remote_host, remote_engine_id = self._get_remote_host_info_by_port(
+                    meta.remote_port,
+                    remote_handshake_port,
+                    meta.remote_host,
+                    meta.remote_engine_id,
+                    meta.remote_multi_nodes_meta_mapping,
+                )
+                remote_port_send_num = (
+                    self.remote_port_send_num[meta.remote_engine_id]
+                    if meta.remote_pcp_size * meta.remote_dcp_size > 1
+                    else None
+                )
+                local_block_ids_replicate_k_for_port = (
+                    local_block_ids_replicate_k
+                    if replicate_k_transfer_port is not None and remote_handshake_port == replicate_k_transfer_port
+                    else None
+                )
+                remote_block_ids_replicate_k_for_port = (
+                    remote_block_ids_replicate_k
+                    if replicate_k_transfer_port is not None and remote_handshake_port == replicate_k_transfer_port
+                    else None
+                )
+                self.kv_recv_thread.add_request(
+                    request_id=req_id,
+                    remote_request_id=remote_req_id,
+                    local_block_ids=local_block_ids_list[pcp_dcp_rank],
+                    remote_block_ids=remote_block_ids_list[pcp_dcp_rank],
+                    group_pulls=group_pulls_list[pcp_dcp_rank][remote_tp_offset],
+                    remote_engine_id=remote_engine_id,
+                    remote_host=remote_host,
+                    remote_handshake_port=remote_handshake_port,
+                    remote_port_send_num=remote_port_send_num,
+                    num_computed_tokens=meta.num_computed_tokens,
+                    all_task_done=(
+                        pcp_dcp_rank == len(remote_handshake_port_list) - 1
+                        and remote_tp_offset == len(remote_ports) - 1
+                    ),
+                    shard_idx=pcp_dcp_rank,
+                    remote_block_size=meta.remote_block_size,
+                    local_block_ids_replicate_k=local_block_ids_replicate_k_for_port,
+                    remote_block_ids_replicate_k=remote_block_ids_replicate_k_for_port,
+                )
+
+    def _wait_for_prefill(self, req_id: str, meta: ReqMeta) -> None:
+        """Register a pull for a request that the prefiller is still computing.
+
+        The pull starts once the prefiller reports that the request has
+        finished and passes its block ids.
+        """
+        if meta.remote_pcp_size * meta.remote_dcp_size * self.pcp_size * self.dcp_size != 1:
+            raise NotImplementedError("Waiting for a running prefiller does not support context parallel yet.")
+        assert self.kv_recv_thread is not None
+        now = time.monotonic()
+        pull = PendingPull(
+            request_id=req_id,
+            remote_request_id=meta.remote_request_id,
+            remote_host=meta.remote_host,
+            handshake_port=self._get_prefill_query_port(req_id, meta),
+            local_block_ids=tuple(meta.local_block_ids) or ((),),
+            started_at=now,
+            deadline=now + self.kv_recv_thread.wait_prefill_timeout,
+            meta=meta,
+        )
+        logger.info(
+            "Request %s waits for the prefiller to finish request %s before pulling %s tokens.",
+            req_id,
+            meta.remote_request_id,
+            meta.num_external_tokens,
+        )
+        self.kv_recv_thread.add_pending_request(pull, self._start_pull)
+
+    def _get_prefill_query_port(self, req_id: str, meta: ReqMeta) -> int:
+        """The handshake port of a prefiller worker that holds the finished request."""
+        prefill_tp_size: int = meta.remote_ptp_size if meta.remote_ptp_size is not None else self._prefill_tp_size
+        if self._is_hma_required:
+            chosen_rank_list, _ = self._get_hybrid_remote_rank_group_pulls(req_id, prefill_tp_size)
+        else:
+            chosen_rank_list = self._get_remote_rank(req_id, prefill_tp_size)
+        return meta.remote_port + chosen_rank_list[0]
 
     def _get_tp_num_need_pulls(self, prefill_tp_size: int | None) -> int:
         if prefill_tp_size is None:

@@ -1,0 +1,407 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for pulling a request before the prefiller has finished it.
+
+They cover how MooncakeConnectorV1 uses ``concurrent_pull``: what its
+scheduler registers, what its threads answer, and how a waiting pull starts.
+vLLM and Mooncake are mocked, see ``_env.py``.
+"""
+
+# Standard
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+# Third Party
+import msgspec
+
+# First Party
+import tests.ut.distributed.concurrent_pull._env  # noqa: F401, E402
+from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_connector as mc
+from vllm_ascend.distributed.kv_transfer.kv_p2p.concurrent_pull import (
+    QUERY_READY_MSG,
+    PendingPull,
+    ReadyPoller,
+    make_ready_reply,
+    parse_ready_reply,
+)
+
+INFO = {
+    "remote_engine_id": "engine-p",
+    "remote_host": "10.0.0.1",
+    "remote_port": 20001,
+    "remote_request_id": "req-1",
+}
+BLOCKS = ([100, 101],), 51
+
+
+class _Blocks:
+    """A decoder request's blocks: 51 in all, of which some are free."""
+
+    def __init__(self, free: range) -> None:
+        self.free = list(free)
+
+    def get_unhashed_block_ids_all_groups(self) -> list[list[int]]:
+        return [list(self.free)]
+
+    def get_block_ids(self) -> tuple[list[int], ...]:
+        return (list(range(51)),)
+
+
+def _scheduler() -> mc.MooncakeConnectorScheduler:
+    scheduler = mc.MooncakeConnectorScheduler.__new__(mc.MooncakeConnectorScheduler)
+    scheduler._reqs_need_recv = {}
+    scheduler._reqs_in_batch = set()
+    return scheduler
+
+
+def _request(params: dict) -> SimpleNamespace:
+    return SimpleNamespace(request_id="d-1", kv_transfer_params=params)
+
+
+def _pull(meta: object, deadline: float) -> PendingPull:
+    return PendingPull(
+        request_id="d-1",
+        remote_request_id="req-1",
+        remote_host="10.0.0.1",
+        handshake_port=20003,
+        local_block_ids=([23, 24],),
+        started_at=time.monotonic(),
+        deadline=deadline,
+        meta=meta,
+    )
+
+
+class TestSchedulerRegistersThePull(unittest.TestCase):
+    def test_the_pull_is_registered_while_the_prefiller_is_still_running(self):
+        scheduler = _scheduler()
+        params = {"do_remote_prefill": True, **INFO}
+
+        scheduler.update_state_after_alloc(_request(params), _Blocks(range(23, 51)), 3556)
+
+        request, free_blocks, all_blocks, num_external_tokens = scheduler._reqs_need_recv["d-1"]
+        self.assertEqual(request.request_id, "d-1")
+        self.assertEqual(free_blocks, [list(range(23, 51))])
+        self.assertEqual(all_blocks, (list(range(51)),))
+        self.assertEqual(num_external_tokens, 3556)
+        # Only one pull per request.
+        self.assertFalse(params["do_remote_prefill"])
+
+    def test_a_finished_prefiller_is_registered_the_same_way(self):
+        scheduler = _scheduler()
+        params = {"do_remote_prefill": True, **INFO, "remote_block_ids": BLOCKS[0]}
+
+        scheduler.update_state_after_alloc(_request(params), _Blocks(range(23, 51)), 3556)
+
+        self.assertIn("d-1", scheduler._reqs_need_recv)
+
+    def test_block_ids_without_the_prefiller_identity_are_refused(self):
+        scheduler = _scheduler()
+        params = {"do_remote_prefill": True, "remote_block_ids": BLOCKS[0]}
+
+        with self.assertLogs("vllm", level="WARNING"):
+            scheduler.update_state_after_alloc(_request(params), _Blocks(range(23, 51)), 3556)
+
+        self.assertEqual(scheduler._reqs_need_recv, {})
+
+    def test_without_a_prefiller_there_is_nothing_to_load(self):
+        scheduler = _scheduler()
+
+        scheduler.update_state_after_alloc(_request({"do_remote_prefill": True}), _Blocks(range(0)), 0)
+
+        self.assertEqual(scheduler._reqs_need_recv, {})
+        with self.assertRaises(AssertionError):
+            scheduler.update_state_after_alloc(_request({"do_remote_prefill": True}), _Blocks(range(23)), 3556)
+
+
+class TestMetadataCarriesTheBlocksLater(unittest.TestCase):
+    def test_a_request_whose_blocks_are_unknown_gets_none(self):
+        meta = mc.MooncakeConnectorMetadata()
+
+        meta.add_new_req(
+            request_id="d-1",
+            local_block_ids=(([23, 24],),),
+            num_external_tokens=256,
+            kv_transfer_params={"do_remote_prefill": True, **INFO},
+        )
+
+        self.assertIsNone(meta.requests["d-1"].remote_block_ids)
+        self.assertEqual(meta.requests["d-1"].remote_request_id, "req-1")
+
+    def test_known_blocks_are_passed_on(self):
+        meta = mc.MooncakeConnectorMetadata()
+
+        meta.add_new_req(
+            request_id="d-1",
+            local_block_ids=(([23, 24],),),
+            num_external_tokens=256,
+            kv_transfer_params={"do_remote_prefill": True, **INFO, "remote_block_ids": BLOCKS[0]},
+        )
+
+        self.assertEqual(meta.requests["d-1"].remote_block_ids, BLOCKS[0])
+
+    def test_finished_blocks_travel_with_the_requests_to_send(self):
+        scheduler = _scheduler()
+        scheduler._reqs_need_send = {"p-1": 1.0}
+        scheduler._reqs_finished = {"p-1": BLOCKS}
+
+        meta = scheduler.build_connector_meta(MagicMock())
+
+        self.assertEqual(meta.requests_finished, {"p-1": BLOCKS})
+        self.assertEqual(scheduler._reqs_finished, {})
+
+
+class TestTaskTrackerKeepsFinishedPulls(unittest.TestCase):
+    def test_blocks_are_kept_while_the_request_waits_for_the_done_signal(self):
+        tracker = mc.KVCacheTaskTracker()
+
+        # Not waiting yet: nothing to keep.
+        tracker.add_finished_pull("p-1", BLOCKS)
+        self.assertIsNone(tracker.get_finished_pull("p-1"))
+
+        tracker.add_req_to_process("p-1")
+        tracker.add_finished_pull("p-1", BLOCKS)
+        self.assertEqual(tracker.get_finished_pull("p-1"), BLOCKS)
+
+        tracker.update_done_task_count("p-1")
+        self.assertIsNone(tracker.get_finished_pull("p-1"))
+
+    def test_nothing_is_kept_for_a_request_without_blocks(self):
+        tracker = mc.KVCacheTaskTracker()
+        tracker.add_req_to_process("p-1")
+
+        tracker.add_finished_pull("p-1", None)
+
+        self.assertIsNone(tracker.get_finished_pull("p-1"))
+
+
+class _Stop(BaseException):
+    """Ends the sending thread's loop after the messages of a test."""
+
+
+class _FakeRouter:
+    """Stands in for the prefiller's socket: hands out questions, records answers."""
+
+    def __init__(self, frames: list) -> None:
+        self._frames = list(frames)
+        self.sent: list[tuple] = []
+
+    def recv_multipart(self) -> list:
+        if not self._frames:
+            raise _Stop
+        return self._frames.pop(0)
+
+    def send_multipart(self, frames: tuple) -> None:
+        self.sent.append(frames)
+
+
+def _sending_thread(finished) -> mc.KVCacheSendingThread:
+    thread = mc.KVCacheSendingThread.__new__(mc.KVCacheSendingThread)
+    thread.task_tracker = mc.KVCacheTaskTracker()
+    thread.metadata = mc.MooncakeAgentMetadata(
+        engine_id="engine-p",
+        te_rpc_port=1,
+        kv_group2layeridx={},
+        block_size=128,
+        kv_caches_base_addr=[[0]],
+        block_size_scale=[[1]],
+        num_blocks=10,
+        block_lens=[[128]],
+        block_strides=[[128]],
+    )
+    if finished is not None:
+        thread.task_tracker.add_req_to_process("p-1")
+        thread.task_tracker.add_finished_pull("p-1", finished)
+    return thread
+
+
+def _question(request_id: str) -> list:
+    return [b"decoder", b"", msgspec.msgpack.Encoder().encode((QUERY_READY_MSG, request_id))]
+
+
+class TestSendingThreadAnswersQueries(unittest.TestCase):
+    def test_a_running_request_is_answered_not_ready(self):
+        thread = _sending_thread(None)
+        sock = _FakeRouter([_question("p-1")])
+
+        with self.assertRaises(_Stop):
+            thread.run_busy_loop(sock)
+
+        self.assertEqual(len(sock.sent), 1)
+        self.assertEqual(sock.sent[0][:2], (b"decoder", b""))
+        self.assertEqual(parse_ready_reply(sock.sent[0][2]), (False, "p-1", None, 0))
+
+    def test_a_finished_request_is_answered_with_its_blocks(self):
+        thread = _sending_thread(BLOCKS)
+        sock = _FakeRouter([_question("p-1")])
+
+        with self.assertRaises(_Stop):
+            thread.run_busy_loop(sock)
+
+        self.assertEqual(parse_ready_reply(sock.sent[0][2]), (True, "p-1", BLOCKS[0], 51))
+
+
+def _recv_thread(answer) -> mc.KVCacheRecvingThread:
+    thread = mc.KVCacheRecvingThread.__new__(mc.KVCacheRecvingThread)
+    thread.ready_poller = ReadyPoller(0.001)
+    thread.pending_lock = threading.Lock()
+    thread.pending_wakeup = threading.Event()
+    thread.poll_thread = None
+    thread._on_ready = {}
+    thread.task_tracker = MagicMock()
+    thread._mark_failed_recv_request = MagicMock()
+    thread._query_ready = answer
+    return thread
+
+
+class TestReceivingThreadWaitsForThePrefiller(unittest.TestCase):
+    def test_the_pull_starts_once_the_prefiller_has_finished(self):
+        meta = SimpleNamespace(remote_block_ids=None, num_prompt_blocks=0)
+        started = threading.Event()
+        started_pull: dict = {}
+
+        def on_ready(pull: PendingPull) -> None:
+            started_pull["pull"] = pull
+            started.set()
+
+        thread = _recv_thread(lambda pull: BLOCKS)
+
+        thread.add_pending_request(_pull(meta, deadline=time.monotonic() + 5), on_ready)
+
+        self.assertTrue(started.wait(5))
+        self.assertEqual((meta.remote_block_ids, meta.num_prompt_blocks), BLOCKS)
+        self.assertIs(started_pull["pull"].meta, meta)
+        self.assertEqual(len(thread.ready_poller), 0)
+        thread.task_tracker.update_done_task_count.assert_not_called()
+
+    def test_a_pull_is_asked_about_until_the_prefiller_answers(self):
+        meta = SimpleNamespace(remote_block_ids=None, num_prompt_blocks=0)
+        answers = [None, None]
+        started = threading.Event()
+        thread = _recv_thread(lambda pull: answers.pop(0) if answers else BLOCKS)
+
+        thread.add_pending_request(_pull(meta, deadline=time.monotonic() + 5), lambda pull: started.set())
+
+        self.assertTrue(started.wait(5))
+        self.assertEqual(answers, [])
+
+    def test_a_pull_that_waited_too_long_is_reported_as_failed(self):
+        failed = threading.Event()
+        thread = _recv_thread(lambda pull: None)
+        thread._mark_failed_recv_request.side_effect = lambda *args: failed.set()
+
+        thread.add_pending_request(_pull(SimpleNamespace(), deadline=time.monotonic() - 1), MagicMock())
+
+        self.assertTrue(failed.wait(5))
+        thread._mark_failed_recv_request.assert_called_once_with("d-1", ([23, 24],))
+        thread.task_tracker.update_done_task_count.assert_called_once_with("d-1")
+        self.assertEqual(len(thread.ready_poller), 0)
+
+
+class _FakeReq:
+    """Stands in for a socket to the prefiller."""
+
+    def __init__(self, reply: bytes | None) -> None:
+        # No reply: the prefiller cannot be reached and sending fails.
+        self._reply = reply
+        self.sent: list[bytes] = []
+        self.closed = False
+
+    def send(self, data: bytes) -> None:
+        if self._reply is None:
+            raise RuntimeError("prefiller unreachable")
+        self.sent.append(data)
+
+    def recv(self) -> bytes:
+        assert self._reply is not None
+        return self._reply
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestQueryingThePrefiller(unittest.TestCase):
+    def _thread_with_socket(self, sock: _FakeReq) -> mc.KVCacheRecvingThread:
+        thread = mc.KVCacheRecvingThread.__new__(mc.KVCacheRecvingThread)
+        thread._get_remote_socket = MagicMock(return_value=sock)
+        thread._return_remote_socket = MagicMock()
+        return thread
+
+    def test_the_prefiller_answer_is_returned(self):
+        pull = _pull(None, deadline=0.0)
+        sock = _FakeReq(make_ready_reply("req-1", BLOCKS[0], BLOCKS[1]))
+        thread = self._thread_with_socket(sock)
+
+        self.assertEqual(thread._query_ready(pull), BLOCKS)
+        self.assertEqual(sock.sent, [msgspec.msgpack.Encoder().encode((QUERY_READY_MSG, "req-1"))])
+        thread._return_remote_socket.assert_called_once_with(sock, "10.0.0.1", 20003)
+        self.assertFalse(sock.closed)
+
+    def test_an_unreachable_prefiller_counts_as_not_ready(self):
+        pull = _pull(None, deadline=0.0)
+        sock = _FakeReq(None)
+        thread = self._thread_with_socket(sock)
+
+        self.assertIsNone(thread._query_ready(pull))
+
+        # A request socket cannot be used again after a failed exchange.
+        self.assertTrue(sock.closed)
+        thread._return_remote_socket.assert_not_called()
+
+
+def _worker() -> mc.MooncakeConnectorWorker:
+    worker = mc.MooncakeConnectorWorker.__new__(mc.MooncakeConnectorWorker)
+    worker.pcp_size = 1
+    worker.dcp_size = 1
+    worker._is_hma_required = False
+    worker._prefill_tp_size = 4
+    worker._get_remote_rank = MagicMock(return_value=[2])
+    worker.kv_recv_thread = MagicMock()
+    worker.kv_recv_thread.wait_prefill_timeout = 50.0
+    return worker
+
+
+def _pending_meta() -> SimpleNamespace:
+    return SimpleNamespace(
+        remote_block_ids=None,
+        remote_request_id="req-1",
+        remote_host="10.0.0.1",
+        remote_port=20001,
+        remote_ptp_size=4,
+        remote_pcp_size=1,
+        remote_dcp_size=1,
+        local_block_ids=(([23],),),
+        num_external_tokens=128,
+    )
+
+
+class TestWorkerWaitsForThePrefiller(unittest.TestCase):
+    def test_the_pull_is_registered_and_starts_the_normal_way_later(self):
+        worker = _worker()
+        meta = _pending_meta()
+
+        worker._wait_for_prefill("d-1", meta)
+
+        worker.kv_recv_thread.add_pending_request.assert_called_once()
+        pull, on_ready = worker.kv_recv_thread.add_pending_request.call_args.args
+        # The worker asks the prefiller rank that serves this request.
+        self.assertEqual(pull.handshake_port, 20003)
+        self.assertEqual(pull.local_block_ids, (([23],),))
+        self.assertAlmostEqual(pull.deadline - pull.started_at, 50.0, places=2)
+        self.assertIs(pull.meta, meta)
+        self.assertEqual(on_ready, worker._start_pull)
+
+    def test_context_parallel_is_refused(self):
+        worker = _worker()
+        meta = _pending_meta()
+        meta.remote_pcp_size = 2
+
+        with self.assertRaises(NotImplementedError):
+            worker._wait_for_prefill("d-1", meta)
+
+        worker.kv_recv_thread.add_pending_request.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

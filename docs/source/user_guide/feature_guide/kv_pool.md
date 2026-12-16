@@ -356,6 +356,14 @@ On the decode node, the connector reports the pool part and the rest of the prom
 
 `AscendMPPDMultiConnector` has the following limits. It needs a model with one full-attention KV cache group. The `AscendStoreConnector` child has to load whole blocks synchronously, so `use_layerwise` and `load_async` are not supported. Outside these limits the connector behaves as `MultiConnector`.
 
+##### Send both legs at once
+
+The example proxy waits for the prefill node's response before it sends a request to the decode node, so the decode node starts after the prefill node has finished. To let the decode node load the pool part while the prefill node computes, start the proxy with `--concurrent`. Also pass `--prefiller-kv-port` with the prefill node's `kv_port` and `--prefiller-engine-id` with the `engine_id` from the prefill node's `kv-transfer-config`. Set `engine_id` on both nodes, to two different values.
+
+With both legs sent at once, the decode node does not know the blocks of the prefill node when the request arrives. Its `MooncakeConnectorV1` asks the prefill node every few milliseconds whether the request has finished there, and pulls the remaining blocks once it has. `wait_prefill_timeout` in the `kv_connector_extra_config` of the decode node's `MooncakeConnectorV1` child sets how long to wait. The default is 120 seconds. It has to stay below the prefill node's `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`, which is when the prefill node frees the blocks of a request that the decode node has not confirmed.
+
+When the prefill node does not answer in time, the blocks to pull are reported as failed to load. With `kv_load_failure_policy` set to `recompute`, the decode node computes them itself. With the default, `fail`, the request fails. `--concurrent` supports one prefill node and does not support context parallel.
+
 #### 2. Start proxy_server
 
 ```shell
