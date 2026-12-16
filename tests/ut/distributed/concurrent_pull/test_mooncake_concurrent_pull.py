@@ -298,6 +298,27 @@ class TestReceivingThreadWaitsForThePrefiller(unittest.TestCase):
         thread.task_tracker.update_done_task_count.assert_called_once_with("d-1")
         self.assertEqual(len(thread.ready_poller), 0)
 
+    def test_a_pull_that_cannot_start_is_reported_as_failed_and_the_thread_goes_on(self):
+        meta = SimpleNamespace(remote_block_ids=None, num_prompt_blocks=0)
+        second_started = threading.Event()
+        broken = _pull(meta, deadline=time.monotonic() + 5)
+        broken.request_id = "d-broken"
+        later = _pull(meta, deadline=time.monotonic() + 5)
+        later.request_id = "d-later"
+        thread = _recv_thread(lambda pull: BLOCKS)
+
+        def cannot_start(pull: PendingPull) -> None:
+            raise RuntimeError("no handshake port")
+
+        with self.assertLogs("vllm", level="ERROR"):
+            thread.add_pending_request(broken, cannot_start)
+            thread.add_pending_request(later, lambda pull: second_started.set())
+            self.assertTrue(second_started.wait(5))
+
+        # The broken pull is reported as failed to load, and does not stop the thread.
+        thread._mark_failed_recv_request.assert_called_once_with("d-broken", ([23, 24],))
+        self.assertTrue(second_started.is_set())
+
 
 class _FakeReq:
     """Stands in for a socket to the prefiller."""
@@ -390,7 +411,12 @@ class TestWorkerWaitsForThePrefiller(unittest.TestCase):
         self.assertEqual(pull.local_block_ids, (([23],),))
         self.assertAlmostEqual(pull.deadline - pull.started_at, 50.0, places=2)
         self.assertIs(pull.meta, meta)
-        self.assertEqual(on_ready, worker._start_pull)
+        # Once the prefiller's blocks arrive, the pull starts the usual way.
+        worker._start_pull = MagicMock()
+
+        on_ready(pull)
+
+        worker._start_pull.assert_called_once_with("d-1", meta)
 
     def test_context_parallel_is_refused(self):
         worker = _worker()

@@ -718,7 +718,18 @@ class KVCacheRecvingThread(threading.Thread):
                 pull.meta.remote_block_ids = result.finished[0]
                 pull.meta.num_prompt_blocks = result.finished[1]
                 if on_ready is not None:
-                    on_ready(result.pull)
+                    try:
+                        on_ready(result.pull)
+                    except Exception as e:
+                        # Do not let one request end the thread that watches
+                        # the others. Its blocks are reported as failed to load.
+                        logger.exception(
+                            "Could not start the pull of request %s. remote_request_id=%s, error=%s",
+                            result.pull.request_id,
+                            result.pull.remote_request_id,
+                            e,
+                        )
+                        self._fail_pending_pull(result.pull)
 
     def _query_ready(self, pull: PendingPull) -> FinishedPull | None:
         """Ask the prefiller whether a request has finished.
@@ -3669,7 +3680,8 @@ class MooncakeConnectorWorker:
             meta.remote_request_id,
             meta.num_external_tokens,
         )
-        self.kv_recv_thread.add_pending_request(pull, self._start_pull)
+        # The receiving thread hands back the pull with the prefiller's blocks.
+        self.kv_recv_thread.add_pending_request(pull, lambda waited: self._start_pull(waited.request_id, waited.meta))
 
     def _get_prefill_query_port(self, req_id: str, meta: ReqMeta) -> int:
         """The handshake port of a prefiller worker that holds the finished request."""
