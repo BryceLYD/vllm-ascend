@@ -34,6 +34,7 @@ class TestPlanKVSources(unittest.TestCase):
 
         assert plan is not None
         self.assertEqual(plan.pool_end, 256)
+        self.assertEqual(plan.transfer_start, 256)
         self.assertEqual(plan.transfer_tokens, 359)
         self.assertEqual(plan.external_tokens, 615)
         self.assertTrue(plan.loads_async)
@@ -53,22 +54,49 @@ class TestPlanKVSources(unittest.TestCase):
         self.assertEqual(plan.transfer_tokens, 103)
         self.assertTrue(plan.loads_async)
 
-    def test_whole_prompt_in_pool_pulls_nothing(self):
+    def test_whole_prompt_in_pool_pulls_the_block_of_the_last_token(self):
         # The pool never reports the last prompt token, so a prompt that is
-        # fully in the pool yields one token less than its length.
+        # fully in the pool yields one token less than its length. The pull
+        # takes the whole block that holds that token.
         plan = plan_kv_sources(0, 511, 512, BLOCK_SIZE)
 
         assert plan is not None
-        self.assertEqual(plan.transfer_tokens, 0)
-        self.assertEqual(plan.external_tokens, 511)
-        self.assertFalse(plan.loads_async)
+        self.assertEqual(plan.transfer_start, 384)
+        self.assertEqual(plan.transfer_tokens, 128)
+        # vLLM is told the length of the prompt, not the sum of the two parts.
+        self.assertEqual(plan.external_tokens, 512)
+        self.assertTrue(plan.loads_async)
 
-    def test_pool_covering_all_but_the_last_token_pulls_nothing(self):
+    def test_pool_covering_all_but_the_last_token_pulls_that_token(self):
         plan = plan_kv_sources(0, 384, 385, BLOCK_SIZE)
 
         assert plan is not None
-        self.assertEqual(plan.transfer_tokens, 0)
-        self.assertFalse(plan.loads_async)
+        self.assertEqual(plan.transfer_start, 384)
+        self.assertEqual(plan.transfer_tokens, 1)
+        self.assertEqual(plan.external_tokens, 385)
+        self.assertTrue(plan.loads_async)
+
+    def test_whole_prompt_in_pool_with_a_prefix_cache_hit(self):
+        # The prefix cache already covers 128 tokens, so vLLM can be told at
+        # most 512 - 128 = 384 external tokens. The pool part and the pulled
+        # block overlap in 127 tokens, but each token is reported once.
+        plan = plan_kv_sources(128, 383, 512, BLOCK_SIZE)
+
+        assert plan is not None
+        self.assertEqual(plan.pool_end, 511)
+        self.assertEqual(plan.transfer_start, 384)
+        self.assertEqual(plan.transfer_tokens, 128)
+        self.assertEqual(plan.external_tokens, 384)
+        self.assertLessEqual(plan.prefix_cache_tokens + plan.external_tokens, plan.prompt_tokens)
+
+    def test_a_plan_always_pulls_at_least_one_token(self):
+        for pool_tokens in range(0, 512, 128):
+            plan = plan_kv_sources(0, pool_tokens, 513, BLOCK_SIZE)
+
+            assert plan is not None, pool_tokens
+            self.assertGreaterEqual(plan.transfer_tokens, 1)
+            self.assertEqual(plan.transfer_start % BLOCK_SIZE, 0)
+            self.assertLessEqual(plan.transfer_start, plan.pool_end)
 
     def test_rest_of_the_prompt_includes_the_last_prompt_token(self):
         plan = plan_kv_sources(0, 384, 615, BLOCK_SIZE)
