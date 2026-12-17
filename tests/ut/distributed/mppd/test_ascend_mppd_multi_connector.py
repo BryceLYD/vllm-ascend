@@ -371,7 +371,7 @@ class TestCanMerge(unittest.TestCase):
             connectors.append(
                 {
                     "kv_connector": "AscendStoreConnector",
-                    "kv_connector_extra_config": {"consumer_is_to_load": True, **(pool_extra_config or {})},
+                    "kv_connector_extra_config": {"enable_lookup": True, **(pool_extra_config or {})},
                 }
             )
         connectors.append(
@@ -450,20 +450,21 @@ class TestCanMerge(unittest.TestCase):
                 self.assertFalse(connector._can_merge(vllm_config, kv_cache_config))
 
     def test_a_prefiller_can_merge_without_the_pool_lookup(self):
-        vllm_config, kv_cache_config = self._config(kv_role="kv_producer", pool_extra_config={})
+        vllm_config, kv_cache_config = self._config(kv_role="kv_producer", pool_extra_config={"enable_lookup": False})
         connector = self._assemble(vllm_config)
 
         self.assertTrue(connector._can_merge(vllm_config, kv_cache_config))
 
     def test_a_decoder_without_the_pool_lookup_is_told_so(self):
-        vllm_config, kv_cache_config = self._config(pool_extra_config={"consumer_is_to_load": False})
+        # Lookup is off by default for a consumer, so the pool would never hit.
+        vllm_config, kv_cache_config = self._config(pool_extra_config={"enable_lookup": False})
         connector = self._assemble(vllm_config)
 
         with self.assertLogs("vllm", level="WARNING") as logs:
             can_merge = connector._can_merge(vllm_config, kv_cache_config)
 
         self.assertTrue(can_merge)
-        self.assertTrue(any("consumer_is_to_load" in line for line in logs.output))
+        self.assertTrue(any("enable_lookup" in line for line in logs.output))
 
 
 if __name__ == "__main__":

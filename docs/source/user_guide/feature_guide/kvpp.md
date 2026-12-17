@@ -173,6 +173,40 @@ Use `MultiConnector` to combine `MooncakeConnectorV2` with `AscendStoreConnector
 }
 ```
 
+#### Splitting one request between the pool and the push
+
+The combination above pools on the prefill node only. `AscendMPPDMultiConnector` also combines the two children on the decode node: a request takes from the KV pool the prefix it finds there, and the prefiller pushes only the rest of the prompt. Use it in place of `MultiConnector` in the decode node's `--kv-transfer-config`; the prefill node keeps the configuration above. The push child needs `use_layerwise: true`, and the pool child has to load whole blocks synchronously, so `use_layerwise` and `load_async` stay off on it. Lookup is off by default for a consumer, so the pool child on the decode node needs `enable_lookup: true`.
+
+```json
+{
+  "kv_connector": "AscendMPPDMultiConnector",
+  "kv_role": "kv_consumer",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_port": 37000,
+        "kv_connector_extra_config": {"use_layerwise": true}
+      },
+      {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {
+          "backend": "memcache",
+          "lookup_rpc_port": "0",
+          "enable_lookup": true
+        }
+      }
+    ]
+  }
+}
+```
+
+Start the proxy with `examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py`. It sends each request to the decode node first, so the pool part is loaded while the prefiller is still computing. The connector there asks the pool, reports the pool part and the rest of the prompt as provided from outside, and publishes the decode node's blocks for the rest through the proxy's metaserver. The prefiller writes those tokens into the published blocks layer by layer, starting at the token the pool part ends at. A request whose numbers the connector cannot split (a pool hit that ends off the block boundary, for example) falls back to `MultiConnector` behavior, and so do all requests when the configuration is not one full-attention KV cache group.
+
+Limits: the split needs one full-attention KV cache group, and it inherits the limits of the layerwise push path, which is experimental; see the disaggregated-prefill design document.
+
 ## Performance
 
 The following measurements of GLM-5.2 on 950DT Products show the impact on cache capacity, time to first token (TTFT), and prefill throughput. The single-node and dual-node deployments use different quantized weights; compare KVPP on and off within each deployment.

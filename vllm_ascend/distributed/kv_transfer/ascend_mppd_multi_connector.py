@@ -117,11 +117,10 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
             )
             return False
 
-        if vllm_config.kv_transfer_config.kv_role == "kv_consumer" and not extra_config.get(
-            "consumer_is_to_load", False
-        ):
+        kv_role = vllm_config.kv_transfer_config.kv_role
+        if kv_role == "kv_consumer" and not extra_config.get("enable_lookup", False):
             logger.warning(
-                "The decoder does not look up the KV pool. Set consumer_is_to_load to true "
+                "The decoder does not look up the KV pool. Set enable_lookup to true "
                 "on the AscendStoreConnector child, or every request pushes its whole "
                 "prompt from the prefiller."
             )
