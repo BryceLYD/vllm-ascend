@@ -1989,10 +1989,14 @@ class MooncakeConnectorScheduler:
             self._reqs_in_batch.add(request.request_id)
         if params is not None and params.get("do_remote_prefill"):
             if pull_is_identified(params):
-                # The params say which prefiller request the KV comes from.
-                # A proxy that waits for the prefiller also passes its block
-                # ids. One that sends both legs at once cannot: the prefiller
-                # is still computing. The worker then waits for the blocks.
+                # The params say which prefiller the KV comes from. A proxy
+                # that waits for the prefiller also passes its block ids and
+                # the id of its request. One that sends both legs at once
+                # cannot: the prefiller is still computing. The worker then
+                # waits for the blocks, and the pull asks for the request by
+                # the decoder's own request id.
+                if params.get("remote_block_ids") is None:
+                    self._name_prefill_request(request, params)
                 local_block_ids = blocks.get_unhashed_block_ids_all_groups() if num_external_tokens > 0 else []
                 local_full_block_ids = blocks.get_block_ids() if num_external_tokens > 0 else tuple()
                 # Get unhashed blocks to pull from remote.
@@ -2008,6 +2012,25 @@ class MooncakeConnectorScheduler:
                 assert num_external_tokens == 0
             # Only trigger 1 KV transfer per request.
             params["do_remote_prefill"] = False
+
+    def _name_prefill_request(self, request: "Request", params: dict[str, Any]) -> None:
+        """Set the id under which the prefiller knows a request that is still running there.
+
+        A pull that waits for the prefiller asks for its request by id, and the
+        prefiller knows the request under the id its engine gave it. A proxy
+        cannot tell that id in advance: each engine derives it from the
+        request's X-Request-Id by a rule of vLLM's. The proxy sends both legs
+        with the same X-Request-Id, so both engines give the request the same
+        id, and the decoder's own request id names it on the prefiller.
+        """
+        if params.get("remote_request_id") not in (None, request.request_id):
+            logger.warning(
+                "Request %s was told to pull the prefiller's request %s. A pull that waits for the "
+                "prefiller asks for the prefiller's request by the decoder's own request id instead.",
+                request.request_id,
+                params["remote_request_id"],
+            )
+        params["remote_request_id"] = request.request_id
 
     def build_connector_meta(
         self,

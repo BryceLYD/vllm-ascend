@@ -26,7 +26,6 @@ INFO = {
     "remote_engine_id": "engine-p",
     "remote_host": "10.0.0.1",
     "remote_port": 20001,
-    "remote_request_id": "req-1",
 }
 BLOCKS: FinishedPull = ([100, 101], [7, 8, 9]), 51
 
@@ -34,7 +33,7 @@ BLOCKS: FinishedPull = ([100, 101], [7, 8, 9]), 51
 def _pull(deadline: float, started_at: float = 0.0) -> PendingPull:
     return PendingPull(
         request_id="d-1",
-        remote_request_id="req-1",
+        remote_request_id="d-1",
         remote_host="10.0.0.1",
         handshake_port=20003,
         local_block_ids=([23, 24],),
@@ -44,8 +43,12 @@ def _pull(deadline: float, started_at: float = 0.0) -> PendingPull:
 
 
 class TestPullIsIdentified(unittest.TestCase):
-    def test_the_four_identifying_fields_are_enough(self):
+    def test_the_prefiller_and_its_handshake_port_are_enough(self):
         self.assertTrue(pull_is_identified(dict(INFO)))
+
+    def test_the_request_id_may_come_along(self):
+        # A proxy that waits for the prefiller also names its request.
+        self.assertTrue(pull_is_identified({**INFO, "remote_request_id": "req-1"}))
 
     def test_block_ids_may_come_along(self):
         self.assertTrue(pull_is_identified({**INFO, "remote_block_ids": BLOCKS[0]}))

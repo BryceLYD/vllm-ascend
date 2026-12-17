@@ -31,7 +31,6 @@ INFO = {
     "remote_engine_id": "engine-p",
     "remote_host": "10.0.0.1",
     "remote_port": 20001,
-    "remote_request_id": "req-1",
 }
 BLOCKS = ([100, 101],), 51
 
@@ -88,13 +87,35 @@ class TestSchedulerRegistersThePull(unittest.TestCase):
         # Only one pull per request.
         self.assertFalse(params["do_remote_prefill"])
 
-    def test_a_finished_prefiller_is_registered_the_same_way(self):
+    def test_the_pull_asks_for_the_prefillers_request_by_the_decoders_own_request_id(self):
+        # vLLM derives a request's id on each engine from the X-Request-Id the
+        # proxy sends on both legs, so the prefiller knows the request under
+        # the decoder's request id. The proxy cannot name that request.
         scheduler = _scheduler()
-        params = {"do_remote_prefill": True, **INFO, "remote_block_ids": BLOCKS[0]}
+        params = {"do_remote_prefill": True, **INFO}
+
+        scheduler.update_state_after_alloc(_request(params), _Blocks(range(23, 51)), 3556)
+
+        self.assertEqual(params["remote_request_id"], "d-1")
+
+    def test_a_request_id_from_the_proxy_is_replaced_with_a_warning(self):
+        scheduler = _scheduler()
+        params = {"do_remote_prefill": True, **INFO, "remote_request_id": "proxy-1"}
+
+        with self.assertLogs("vllm", level="WARNING") as logs:
+            scheduler.update_state_after_alloc(_request(params), _Blocks(range(23, 51)), 3556)
+
+        self.assertEqual(params["remote_request_id"], "d-1")
+        self.assertTrue(any("proxy-1" in line for line in logs.output))
+
+    def test_a_finished_prefillers_request_keeps_the_id_it_reported(self):
+        scheduler = _scheduler()
+        params = {"do_remote_prefill": True, **INFO, "remote_request_id": "p-1", "remote_block_ids": BLOCKS[0]}
 
         scheduler.update_state_after_alloc(_request(params), _Blocks(range(23, 51)), 3556)
 
         self.assertIn("d-1", scheduler._reqs_need_recv)
+        self.assertEqual(params["remote_request_id"], "p-1")
 
     def test_block_ids_without_the_prefiller_identity_are_refused(self):
         scheduler = _scheduler()
@@ -123,23 +144,31 @@ class TestMetadataCarriesTheBlocksLater(unittest.TestCase):
             request_id="d-1",
             local_block_ids=(([23, 24],),),
             num_external_tokens=256,
-            kv_transfer_params={"do_remote_prefill": True, **INFO},
+            # The scheduler names the prefiller's request before the metadata is built.
+            kv_transfer_params={"do_remote_prefill": True, **INFO, "remote_request_id": "d-1"},
         )
 
         self.assertIsNone(meta.requests["d-1"].remote_block_ids)
-        self.assertEqual(meta.requests["d-1"].remote_request_id, "req-1")
+        self.assertEqual(meta.requests["d-1"].remote_request_id, "d-1")
 
     def test_known_blocks_are_passed_on(self):
         meta = mc.MooncakeConnectorMetadata()
 
+        # A prefiller that has finished the request names it itself.
         meta.add_new_req(
             request_id="d-1",
             local_block_ids=(([23, 24],),),
             num_external_tokens=256,
-            kv_transfer_params={"do_remote_prefill": True, **INFO, "remote_block_ids": BLOCKS[0]},
+            kv_transfer_params={
+                "do_remote_prefill": True,
+                **INFO,
+                "remote_request_id": "p-1",
+                "remote_block_ids": BLOCKS[0],
+            },
         )
 
         self.assertEqual(meta.requests["d-1"].remote_block_ids, BLOCKS[0])
+        self.assertEqual(meta.requests["d-1"].remote_request_id, "p-1")
 
     def test_finished_blocks_travel_with_the_requests_to_send(self):
         scheduler = _scheduler()

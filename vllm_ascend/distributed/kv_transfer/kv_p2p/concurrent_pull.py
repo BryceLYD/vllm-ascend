@@ -26,10 +26,10 @@ QUERY_READY_MSG = b"query_ready_msg"
 REQUEST_READY_MSG = b"request_ready_msg"
 REQUEST_NOT_READY_MSG = b"request_not_ready_msg"
 
-# The fields of ``kv_transfer_params`` that say which prefiller, and which of
-# its requests, the KV comes from. A proxy can fill them in when it sends the
-# decode request, long before the prefiller has finished the request.
-REMOTE_INFO_FIELDS = ("remote_engine_id", "remote_host", "remote_port", "remote_request_id")
+# The fields of ``kv_transfer_params`` that say which prefiller the KV comes
+# from. A proxy can fill them in when it sends the decode request, long before
+# the prefiller has finished the request.
+REMOTE_INFO_FIELDS = ("remote_engine_id", "remote_host", "remote_port")
 
 # The prefiller's block ids for a finished request, and the number of blocks
 # its prompt takes.
@@ -49,11 +49,11 @@ _decoder = msgspec.msgpack.Decoder()
 
 
 def pull_is_identified(params: dict[str, Any] | None) -> bool:
-    """Whether ``params`` says which prefiller request the KV comes from.
+    """Whether ``params`` says which prefiller the KV comes from.
 
     It does when the prefiller has already finished the request, in which case
-    the params also carry its block ids, and when it is still running, in which
-    case only the identifying fields are there.
+    the params also carry its block ids and the id of its request, and when it
+    is still running, in which case only the prefiller's address is there.
     """
     return params is not None and all(field in params for field in REMOTE_INFO_FIELDS)
 
@@ -92,7 +92,9 @@ class PendingPull:
     """The request id on the decoder."""
 
     remote_request_id: str
-    """The request id on the prefiller. The proxy gives both legs the same id."""
+    """The request id on the prefiller. A pull that waits for the prefiller uses
+    the decoder's own request id: both engines derive their request id from the
+    same X-Request-Id."""
 
     remote_host: str
     handshake_port: int

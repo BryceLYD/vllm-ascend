@@ -852,13 +852,14 @@ def build_prefill_request(req_data: dict) -> dict:
     return payload
 
 
-def build_decode_transfer_params(prefiller_host: str, request_id: str) -> dict:
+def build_decode_transfer_params(prefiller_host: str) -> dict:
     """What the decode request carries when both legs are sent at the same time.
 
     The prefiller is still computing, so its block ids are not known yet. The
     connector on the decoder asks the prefiller for them once the request has
-    finished there. Both legs carry the same X-Request-Id, which vLLM uses as
-    the request id, so the decoder knows the request's id on the prefiller.
+    finished there. It names the request by the decoder's own request id: both
+    legs carry the same X-Request-Id, and vLLM derives each engine's request
+    id from it by the same rule, so the request has the same id on both.
     """
     args = get_global_args()
     return {
@@ -867,7 +868,6 @@ def build_decode_transfer_params(prefiller_host: str, request_id: str) -> dict:
         "remote_engine_id": args.prefiller_engine_id,
         "remote_host": prefiller_host,
         "remote_port": args.prefiller_kv_port,
-        "remote_request_id": request_id,
     }
 
 
@@ -1054,7 +1054,7 @@ async def assign_instances(
         raise
 
     if prefill_task is not None:
-        req_data["kv_transfer_params"] = build_decode_transfer_params(prefiller["host"], request_id)
+        req_data["kv_transfer_params"] = build_decode_transfer_params(prefiller["host"])
 
     prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
     decoder_client = await runtime.get_client(ServerRole.DECODE, decoder["key"])
