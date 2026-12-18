@@ -34,9 +34,6 @@ from vllm_ascend.distributed.kv_transfer.mppd_merge import (
     KVSourcePlan,
     plan_kv_sources,
 )
-from vllm_ascend.distributed.kv_transfer.mppd_register import (
-    uncovered_parts,
-)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -221,52 +218,6 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         if self._transfer is None:
             return list(self._connectors)
         return [self._transfer] + [c for c in self._connectors if c is not self._transfer]
-
-    def register_kv_caches(self, kv_caches: dict[str, Any]) -> None:
-        # Both children register the KV cache memory with the same transfer
-        # engine. The push child goes first; see _register_pool_caches for
-        # what happens to the pool's registration.
-        if self._pool is None or self._transfer is None:
-            super().register_kv_caches(kv_caches)
-            return
-        for connector in self._connectors_in_load_order():
-            if connector is self._pool:
-                _register_pool_caches(connector, kv_caches)
-            else:
-                connector.register_kv_caches(kv_caches)
-
-
-def _register_pool_caches(pool: Any, kv_caches: dict[str, Any]) -> None:
-    """Let the KV pool register the KV caches, minus what is registered already.
-
-    The push child has registered the KV cache memory by the time this runs,
-    with the ranges it computed from the configured tensors. The pool computes
-    its own ranges from the tensors' addresses, and they need not be the same.
-    The transfer engine rejects a range that overlaps a registered one without
-    being identical. While the pool registers, the engine's register call is
-    therefore replaced by one that registers only the parts that no registered
-    range covers: a part inside a registered range needs no registration of
-    its own.
-    """
-    from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
-
-    register_buffer = global_te.register_buffer
-
-    def register_uncovered(ptrs, sizes):
-        new_ptrs: list[int] = []
-        new_sizes: list[int] = []
-        for ptr, size in zip(ptrs, sizes):
-            for start, end in uncovered_parts(int(ptr), int(size), global_te.registered_buffers):
-                new_ptrs.append(start)
-                new_sizes.append(end - start)
-        if new_ptrs:
-            register_buffer(new_ptrs, new_sizes)
-
-    global_te.register_buffer = register_uncovered
-    try:
-        pool.register_kv_caches(kv_caches)
-    finally:
-        global_te.register_buffer = register_buffer
 
 
 def _children_by_name(vllm_config: VllmConfig, connectors: list) -> dict[str, Any]:

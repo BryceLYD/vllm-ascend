@@ -39,29 +39,6 @@ def _stub(name: str, **attrs: object) -> None:
     sys.modules[name] = module
 
 
-class _FakeTransferEngine:
-    """Stands in for the wrapper around the transfer engine that connectors share.
-
-    It records every registration and keeps the ranges that are registered,
-    like the real wrapper does.
-    """
-
-    def __init__(self) -> None:
-        self.registered_buffers: list[tuple[int, int]] = []
-        self.calls: list[tuple[list[int], list[int]]] = []
-
-    def register_buffer(self, ptrs, sizes):
-        self.calls.append(([int(p) for p in ptrs], [int(s) for s in sizes]))
-        known = set(self.registered_buffers)
-        for ptr, size in zip(ptrs, sizes):
-            if (ptr, size) not in known:
-                self.registered_buffers.append((int(ptr), int(size)))
-                known.add((ptr, size))
-
-
-fake_global_te = _FakeTransferEngine()
-
-
 def _prepare_for_mocked_vllm() -> None:
     if not mock_deps._MOCK_VLLM_DEPS:
         return
@@ -82,15 +59,6 @@ def _prepare_for_mocked_vllm() -> None:
     base = sys.modules["vllm.distributed.kv_transfer.kv_connector.v1.base"]
     if not hasattr(base, "supports_hma"):
         base.supports_hma = lambda connector: False  # type: ignore[attr-defined]
-
-    # The wrapper around the transfer engine that both children register
-    # the KV cache memory with. The ascend_store mocks install a mock for
-    # this module; point its global_te at the fake, so that tests can see
-    # what gets registered.
-    _stub("vllm_ascend.distributed.kv_transfer.utils")
-    engine_name = "vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine"
-    _stub(engine_name)
-    sys.modules[engine_name].global_te = fake_global_te
 
     # The helper modules AscendMultiConnector imports at module level.
     _stub("vllm_ascend.distributed.kv_transfer.kv_p2p")
