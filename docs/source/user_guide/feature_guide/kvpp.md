@@ -175,11 +175,11 @@ Use `MultiConnector` to combine `MooncakeConnectorV2` with `AscendStoreConnector
 
 #### Splitting one request between the pool and the push
 
-The combination above pools on the prefill node only. `AscendMPPDMultiConnector` also combines the two children on the decode node: a request takes from the KV pool the prefix it finds there, and the prefiller pushes only the rest of the prompt. Use it in place of `MultiConnector` in the decode node's `--kv-transfer-config`. The prefill node keeps the two children of the configuration above, but its Mooncake child needs `use_layerwise: true` as well, so that it pushes instead of waiting to be pulled:
+The combination above pools on the prefill node only. `AscendMPPDMultiConnector` also combines the two children on the decode node: a request takes from the KV pool the prefix it finds there, and the prefiller pushes only the rest of the prompt. Use it on both nodes in place of `MultiConnector`. On the prefill node it behaves as `MultiConnector`, apart from the memory registration described below. Its Mooncake child needs `use_layerwise: true` there as well, so that it pushes instead of waiting to be pulled:
 
 ```json
 {
-  "kv_connector": "MultiConnector",
+  "kv_connector": "AscendMPPDMultiConnector",
   "kv_role": "kv_producer",
   "kv_connector_extra_config": {
     "connectors": [
@@ -232,6 +232,8 @@ On the decode node, the pool child has to load whole blocks synchronously, so `u
 ```
 
 Start the proxy with `examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py`. It sends each request to the decode node first, so the pool part is loaded while the prefiller is still computing. The connector there asks the pool, reports the pool part and the rest of the prompt as provided from outside, and publishes the decode node's blocks for the rest through the proxy's metaserver. The prefiller writes those tokens into the published blocks layer by layer, starting at the token the pool part ends at. A request whose numbers the connector cannot split (a pool hit that ends off the block boundary, for example) falls back to `MultiConnector` behavior, and so do all requests when the configuration is not one full-attention KV cache group.
+
+The connector has to be used on the prefill node as well, for a reason that has nothing to do with the split: the push child and the pool both register the KV cache memory with the same transfer engine, by ranges that need not be identical, and the engine rejects a range that overlaps a registered one (`ERR_ADDRESS_OVERLAPPED`, reported as `ret_value=-7`). `AscendMPPDMultiConnector` has the push child register first and the pool register only what no registered range covers. Under a plain `MultiConnector` the pool's registration fails and the workers exit at startup.
 
 Limits: the split needs one full-attention KV cache group, and it inherits the limits of the layerwise push path, which is experimental; see the disaggregated-prefill design document. The push accepts the default NHD layout only when each TP rank holds exactly one KV head, which for a model with 8 KV heads means TP=8. With more KV heads per rank, both nodes need the HND layout, which the Ascend attention backend selects from the environment variable `VLLM_KV_CACHE_LAYOUT=HND`. A block's bytes depend on the layout, so keep it the same on both nodes and in the pool.
 

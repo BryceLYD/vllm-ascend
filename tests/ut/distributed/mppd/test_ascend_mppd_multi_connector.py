@@ -7,8 +7,8 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 # First Party
-import tests.ut.distributed.mppd._env  # noqa: F401, E502
-from tests.ut.distributed.mppd._env import mock_deps
+import tests.ut.distributed.mppd._env as _env  # noqa: F401, E502
+from tests.ut.distributed.mppd._env import fake_global_te, mock_deps
 from vllm_ascend.distributed.kv_transfer.ascend_mppd_multi_connector import (
     POOL_CONNECTOR_NAMES,
     AscendMPPDMultiConnector,
@@ -344,6 +344,80 @@ class TestStartLoad(unittest.TestCase):
         harness.connector.start_load_kv(None)
 
         self.assertEqual(order, ["pool", "other", "transfer"])
+
+
+class TestRegisterKVCaches(unittest.TestCase):
+    """Both children register the KV cache memory with one transfer engine."""
+
+    def setUp(self):
+        fake_global_te.registered_buffers = []
+        fake_global_te.calls = []
+        self.order: list[str] = []
+        self.harness = _Harness(pool_tokens=0)
+        # What each child asks the engine to register.
+        self.push_ranges = ([0x200000], [0x10000])
+        self.pool_ranges = ([0x200000], [0x8000])
+        self.harness.transfer.register_kv_caches.side_effect = lambda kv: (
+            self.order.append("transfer") or fake_global_te.register_buffer(*self.push_ranges)
+        )
+        self.harness.pool.register_kv_caches.side_effect = lambda kv: (
+            self.order.append("pool") or fake_global_te.register_buffer(*self.pool_ranges)
+        )
+
+    def register(self) -> None:
+        self.harness.connector.register_kv_caches({"layer": object()})
+
+    def test_the_push_child_registers_first_and_the_pool_skips_what_it_covered(self):
+        # The push child covers the whole range the pool asks for.
+        self.register()
+
+        self.assertEqual(self.order, ["transfer", "pool"])
+        self.assertEqual(fake_global_te.registered_buffers, [(0x200000, 0x10000)])
+        # Only the push child's registration reached the engine.
+        self.assertEqual(len(fake_global_te.calls), 1)
+
+    def test_the_pool_registers_only_what_the_push_child_left_out(self):
+        self.push_ranges = ([0x200000], [0x8000])
+        self.pool_ranges = ([0x200000], [0x10000])
+
+        self.register()
+
+        self.assertEqual(fake_global_te.registered_buffers, [(0x200000, 0x8000), (0x208000, 0x8000)])
+        self.assertEqual(fake_global_te.calls[-1], ([0x208000], [0x8000]))
+
+    def test_a_gap_between_two_registered_ranges_is_registered_by_the_pool(self):
+        self.push_ranges = ([0x200000, 0x204000], [0x1000, 0x1000])
+        self.pool_ranges = ([0x200000], [0x5000])
+
+        self.register()
+
+        self.assertEqual(fake_global_te.calls[-1], ([0x201000], [0x3000]))
+
+    def test_the_engine_register_call_is_restored_after_the_pool_registers(self):
+        original = fake_global_te.register_buffer
+
+        self.register()
+
+        self.assertEqual(fake_global_te.register_buffer, original)
+
+    def test_the_engine_register_call_is_restored_when_the_pool_fails(self):
+        original = fake_global_te.register_buffer
+        self.harness.pool.register_kv_caches.side_effect = RuntimeError("pool failed")
+
+        with self.assertRaisesRegex(RuntimeError, "pool failed"):
+            self.register()
+
+        self.assertEqual(fake_global_te.register_buffer, original)
+
+    def test_without_both_children_the_parent_registers(self):
+        self.harness.connector._pool = None
+
+        with patch.object(_PARENT, "register_kv_caches", create=True) as fallback:
+            self.register()
+
+        fallback.assert_called_once()
+        self.harness.transfer.register_kv_caches.assert_not_called()
+        self.harness.pool.register_kv_caches.assert_not_called()
 
 
 class TestClassFlags(unittest.TestCase):
