@@ -101,6 +101,31 @@ class TestLookup(unittest.TestCase):
             {"req-1": KVSourcePlan(0, 256, 359, 615)},
         )
 
+    def test_the_split_is_logged_once(self):
+        # The push path logs nothing unless it fails, so this line is how a
+        # run shows that a request took the pool and the push.
+        harness = _Harness(pool_tokens=256)
+
+        with self.assertLogs("vllm", level="INFO") as logs:
+            harness.lookup(_request(615))
+
+        lines = [line for line in logs.output if "AscendMPPDMultiConnector: request" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("req-1", lines[0])
+        self.assertIn("256 tokens from the KV pool and 359 from the push", lines[0])
+        self.assertIn("starts at token 256", lines[0])
+
+    def test_a_request_that_is_not_merged_logs_no_split(self):
+        harness = _Harness(pool_tokens=256)
+        request = _request(615)
+        del request.kv_transfer_params["metaserver"]
+
+        with (
+            patch.object(_PARENT, "get_num_new_matched_tokens", return_value=(0, False)),
+            self.assertNoLogs("vllm", level="INFO"),
+        ):
+            harness.lookup(request)
+
     def test_prefix_cache_hit_counts_as_held(self):
         harness = _Harness(pool_tokens=256)
 

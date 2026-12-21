@@ -159,6 +159,16 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         if plan is None:
             return super().get_num_new_matched_tokens(request, num_computed_tokens)
         self._plans[request.request_id] = plan
+        # The push path itself logs nothing unless it fails, so say here how
+        # the prompt was split.
+        logger.info(
+            "AscendMPPDMultiConnector: request %s takes %d tokens from the KV pool and %d from the push, "
+            "which starts at token %d",
+            request.request_id,
+            plan.pool_tokens,
+            plan.transfer_tokens,
+            plan.transfer_start,
+        )
 
         assert self._transfer is not None
         # The push child notes how many tokens the decoder already holds:
