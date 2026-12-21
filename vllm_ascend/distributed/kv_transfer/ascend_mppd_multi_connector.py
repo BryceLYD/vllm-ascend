@@ -89,6 +89,8 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         # request id -> how its prompt is split, from the lookup to the allocation.
         self._plans: dict[str, KVSourcePlan] = {}
         self._block_size = vllm_config.cache_config.block_size
+        # The KV cache groups whose blocks the pool and the push fill.
+        self._transfer_group_ids: tuple[int, ...] = tuple(kv_cache_config.transfer_group_ids)
         self._merges = self._can_merge(vllm_config, kv_cache_config)
 
     def _can_merge(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> bool:
@@ -194,6 +196,20 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
             blocks,
             plan.transfer_tokens,
         )
+
+    def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
+        """The KV cache groups whose blocks come from outside for a request.
+
+        vLLM asks this while it allocates the blocks of a request that waits
+        for KV, and leaves the blocks of these groups unzeroed. The parent
+        asks the child that claimed the request in its
+        get_num_new_matched_tokens, which a merged request bypasses. The pool
+        and the push fill every group of a merged request, as a plain transfer
+        does, so every group that takes part in transfers is returned.
+        """
+        if request.request_id not in self._plans:
+            return super().get_loaded_kv_cache_group_ids(request)
+        return self._transfer_group_ids
 
     def request_finished_all_groups(
         self,

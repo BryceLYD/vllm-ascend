@@ -72,6 +72,7 @@ class _Harness:
         self.connector._transfer = self.transfer
         self.connector._plans = {}
         self.connector._block_size = BLOCK_SIZE
+        self.connector._transfer_group_ids = (0,)
         self.connector._merges = True
 
     def lookup(self, request: MagicMock, num_computed_tokens: int = 0) -> tuple[int, bool]:
@@ -298,6 +299,40 @@ class TestAllocate(unittest.TestCase):
             harness.allocate(request, _Blocks(615, prefix_cached_tokens=0), 10)
 
         harness.pool.update_state_after_alloc.assert_not_called()
+
+
+class TestLoadedGroups(unittest.TestCase):
+    """vLLM asks which KV cache groups a request's blocks are filled in from outside."""
+
+    def test_a_merged_request_loads_every_transfer_group(self):
+        harness = _Harness(pool_tokens=256)
+        request = _request(615)
+        harness.connector._transfer_group_ids = (0, 1)
+
+        harness.lookup(request)
+
+        # vLLM asks between the lookup and the allocation, while the plan exists.
+        self.assertEqual(harness.connector.get_loaded_kv_cache_group_ids(request), (0, 1))
+
+    def test_without_a_plan_the_parent_answers(self):
+        # The parent looks up the child that claimed the request. It only
+        # knows requests that went through its own lookup.
+        harness = _Harness(pool_tokens=256)
+
+        with patch.object(_PARENT, "get_loaded_kv_cache_group_ids", return_value=(7,), create=True) as fallback:
+            self.assertEqual(harness.connector.get_loaded_kv_cache_group_ids(_request(615)), (7,))
+
+        fallback.assert_called_once()
+
+    def test_the_plan_is_dropped_at_the_allocation(self):
+        harness = _Harness(pool_tokens=256)
+        request = _request(615)
+        harness.connector._transfer_group_ids = (0,)
+        harness.lookup(request)
+        harness.allocate(request, _Blocks(615, prefix_cached_tokens=0), 615)
+
+        with patch.object(_PARENT, "get_loaded_kv_cache_group_ids", return_value=(7,), create=True):
+            self.assertEqual(harness.connector.get_loaded_kv_cache_group_ids(request), (7,))
 
 
 class TestRequestFinished(unittest.TestCase):
