@@ -171,11 +171,17 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         )
 
         assert self._transfer is not None
-        # The push child notes how many tokens the decoder already holds:
-        # the pool part, and the prefix cache before it. The prefiller
-        # starts writing at that token, and pairs its blocks with the
-        # decoder's by the token's position in the prompt.
-        self._transfer.get_num_new_matched_tokens(request, plan.pool_end)
+        # The push child notes how many tokens the decoder already holds, and
+        # the prefiller writes from that token on, in whole blocks. It is told
+        # where the pushed part starts, not where the pool part ends: the
+        # pushed part starts on a block boundary, so this number and the
+        # tokens the push is asked for add up to the length of the prompt.
+        # The prefiller announces that it is done once it has written that
+        # many tokens, which it can only do when the two add up to the
+        # prompt's length: a pool part that ends inside a block would ask for
+        # more tokens than the prefiller computes. The tokens of that block
+        # are then written by the pool and by the push alike.
+        self._transfer.get_num_new_matched_tokens(request, plan.transfer_start)
         return plan.external_tokens, plan.loads_async
 
     def update_state_after_alloc(self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int) -> None:

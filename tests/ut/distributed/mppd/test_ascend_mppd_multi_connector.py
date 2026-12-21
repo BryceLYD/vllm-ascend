@@ -150,8 +150,11 @@ class TestLookup(unittest.TestCase):
 
         # The pool never reports the last prompt token, so a prompt that is
         # fully in the pool yields one token less than its length. The push
-        # then takes the whole block that holds that token.
-        harness.transfer.get_num_new_matched_tokens.assert_called_once_with(request, 511)
+        # then takes the whole block that holds that token. The push child is
+        # told that the decoder holds the tokens before that block, 384 of
+        # them: with the 128 tokens the push is asked for, they add up to the
+        # prompt's length, which is what tells the prefiller it is done.
+        harness.transfer.get_num_new_matched_tokens.assert_called_once_with(request, 384)
         self.assertEqual(
             harness.connector._plans,
             {"req-1": KVSourcePlan(0, 511, 128, 512)},
@@ -166,11 +169,30 @@ class TestLookup(unittest.TestCase):
 
         self.assertEqual(harness.lookup(request, num_computed_tokens=128), (384, True))
 
-        harness.transfer.get_num_new_matched_tokens.assert_called_once_with(request, 511)
+        harness.transfer.get_num_new_matched_tokens.assert_called_once_with(request, 384)
         self.assertEqual(
             harness.connector._plans,
             {"req-1": KVSourcePlan(128, 383, 128, 512)},
         )
+
+    def test_what_the_push_child_is_told_adds_up_to_the_prompt(self):
+        # The prefiller announces that it is done once it has written, for
+        # every layer, the tokens the decoder is said to hold plus the tokens
+        # the push is asked for. It never writes more tokens than the prompt
+        # has, so the two numbers have to add up to the prompt's length,
+        # also when the pool part ends inside the last block.
+        for pool_tokens in (0, 128, 256, 384, 511):
+            with self.subTest(pool_tokens=pool_tokens):
+                harness = _Harness(pool_tokens=pool_tokens)
+                request = _request(512)
+
+                harness.lookup(request)
+
+                held = harness.transfer.get_num_new_matched_tokens.call_args.args[1]
+                plan = harness.connector._plans["req-1"]
+                self.assertEqual(held, plan.transfer_start)
+                self.assertEqual(held % BLOCK_SIZE, 0)
+                self.assertEqual(held + plan.transfer_tokens, 512)
 
     def test_no_pool_hit_pushes_the_whole_prompt(self):
         harness = _Harness(pool_tokens=0)
