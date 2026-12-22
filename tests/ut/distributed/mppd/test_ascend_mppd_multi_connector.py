@@ -10,13 +10,9 @@ from unittest.mock import MagicMock, patch
 import tests.ut.distributed.mppd._env  # noqa: F401, E502
 from tests.ut.distributed.mppd._env import mock_deps
 from vllm_ascend.distributed.kv_transfer.ascend_mppd_multi_connector import (
-    POOL_CONNECTOR_NAMES,
     AscendMPPDMultiConnector,
-    _children_by_name,
-    _first_child,
-    _push_child,
 )
-from vllm_ascend.distributed.kv_transfer.mppd_merge import KVSourcePlan
+from vllm_ascend.distributed.kv_transfer.mppd_merge import KVSourcePlan, TailBlocksView
 
 BLOCK_SIZE = 128
 # The class this connector inherits from, which provides the MultiConnector
@@ -57,8 +53,26 @@ def _request(prompt_tokens: int, **transfer_params: Any) -> MagicMock:
     return request
 
 
+def _pull_request(prompt_tokens: int) -> MagicMock:
+    """A request as the sequential proxy sends it: no metaserver, but the prefiller's blocks."""
+    request = _request(prompt_tokens)
+    del request.kv_transfer_params["metaserver"]
+    request.kv_transfer_params["remote_block_ids"] = [[100, 101, 102, 103, 104]]
+    return request
+
+
+class _TwoGroupBlocks(_Blocks):
+    """A request's blocks in a hybrid model: a full-attention group and a group that keeps a state."""
+
+    def get_unhashed_block_ids_all_groups(self) -> list[list[int]]:
+        return super().get_unhashed_block_ids_all_groups() + [[500]]
+
+    def get_block_ids(self) -> tuple[list[int], ...]:
+        return super().get_block_ids() + ([500],)
+
+
 class _Harness:
-    """A connector with a KV pool child, a push child and one unrelated child."""
+    """A connector with a KV pool child, a transfer child and one unrelated child."""
 
     def __init__(self, pool_tokens: int, *, pool_loads_async: bool = False) -> None:
         self.connector = AscendMPPDMultiConnector.__new__(AscendMPPDMultiConnector)
@@ -70,9 +84,12 @@ class _Harness:
         self.connector._connectors = [self.pool, self.other, self.transfer]
         self.connector._pool = self.pool
         self.connector._transfer = self.transfer
+        self.connector._transfer_pulls = False
         self.connector._plans = {}
         self.connector._block_size = BLOCK_SIZE
         self.connector._transfer_group_ids = (0,)
+        self.connector._attention_group_ids = (0,)
+        self.connector._stateful = False
         self.connector._merges = True
 
     def lookup(self, request: MagicMock, num_computed_tokens: int = 0) -> tuple[int, bool]:
@@ -214,16 +231,20 @@ class TestLookup(unittest.TestCase):
 
         self.assertEqual(list(harness.connector._plans), ["req-1"])
 
-    def test_pool_hit_off_the_block_boundary_falls_back(self):
+    def test_a_pool_hit_off_the_block_boundary_is_merged_too(self):
+        # The push starts at the block boundary inside the pool part: with
+        # 128 prefix-cached tokens and 200 from the pool, the pool part ends
+        # at token 328 and the push starts at 256, covering that block again.
         harness = _Harness(pool_tokens=200)
         request = _request(615)
 
-        with patch.object(_PARENT, "get_num_new_matched_tokens", return_value=(7, False)) as fallback:
-            self.assertEqual(harness.lookup(request, 128), (7, False))
+        self.assertEqual(harness.lookup(request, 128), (487, True))
 
-        fallback.assert_called_once_with(request, 128)
-        harness.transfer.get_num_new_matched_tokens.assert_not_called()
-        self.assertEqual(harness.connector._plans, {})
+        harness.transfer.get_num_new_matched_tokens.assert_called_once_with(request, 256)
+        self.assertEqual(
+            harness.connector._plans,
+            {"req-1": KVSourcePlan(128, 200, 359, 615)},
+        )
 
     def test_request_without_metaserver_is_not_merged(self):
         # Requests of the sequential pull path carry no metaserver endpoint;
@@ -382,6 +403,126 @@ class TestLoadedGroups(unittest.TestCase):
             self.assertEqual(harness.connector.get_loaded_kv_cache_group_ids(request), (7,))
 
 
+class TestPullTransfer(unittest.TestCase):
+    """The transfer child is MooncakeConnectorV1, with which the decoder reads the prefiller's blocks."""
+
+    def setUp(self):
+        self.harness = _Harness(pool_tokens=256)
+        self.harness.connector._transfer_pulls = True
+
+    def test_a_request_with_the_prefillers_blocks_is_merged(self):
+        self.assertEqual(self.harness.lookup(_pull_request(615)), (615, True))
+
+    def test_a_request_without_the_prefillers_blocks_is_not_merged(self):
+        # Without the prefiller's blocks there is nothing to pull. A request
+        # of the layerwise proxy carries none either, so it is not merged
+        # when the transfer child pulls.
+        request = _request(615)
+        del request.kv_transfer_params["metaserver"]
+
+        with patch.object(_PARENT, "get_num_new_matched_tokens", return_value=(0, False)) as fallback:
+            self.assertEqual(self.harness.lookup(request), (0, False))
+
+        fallback.assert_called_once()
+        self.harness.pool.get_num_new_matched_tokens.assert_not_called()
+
+    def test_the_pull_child_is_told_where_the_pool_part_ends(self):
+        # The pull connector pairs the decoder's free blocks with the
+        # prefiller's blocks that follow the tokens it is told the decoder
+        # already holds.
+        request = _pull_request(615)
+
+        self.harness.lookup(request)
+
+        self.harness.transfer.get_num_new_matched_tokens.assert_called_once_with(request, 256)
+
+    def test_the_pull_child_is_given_the_blocks_behind_the_pool_part(self):
+        request = _pull_request(615)
+        blocks = _Blocks(615, prefix_cached_tokens=0)
+        self.harness.lookup(request)
+
+        self.harness.allocate(request, blocks, 615)
+
+        view = self.harness.child_blocks(self.harness.transfer)
+        self.assertIsInstance(view, TailBlocksView)
+        # The pool fills the first two blocks, the pull the other three.
+        self.assertEqual(view.get_unhashed_block_ids_all_groups(), [[2, 3, 4]])
+        self.assertEqual(view.get_block_ids(), blocks.get_block_ids())
+        self.harness.transfer.update_state_after_alloc.assert_called_once_with(request, view, 359)
+
+    def test_the_blocks_of_a_group_that_keeps_a_state_stay_in_the_view(self):
+        request = _pull_request(615)
+        blocks = _TwoGroupBlocks(615, prefix_cached_tokens=0)
+
+        self.harness.lookup(request)
+        self.harness.allocate(request, blocks, 615)
+
+        # The state group's one block is where the pulled state lands.
+        view = self.harness.child_blocks(self.harness.transfer)
+        self.assertEqual(view.get_unhashed_block_ids_all_groups(), [[2, 3, 4], [500]])
+
+    def test_the_pool_loads_before_the_pull_is_registered(self):
+        order: list[str] = []
+        names = {id(self.harness.pool): "pool", id(self.harness.other): "other", id(self.harness.transfer): "transfer"}
+        for child in (self.harness.pool, self.harness.other, self.harness.transfer):
+            child.start_load_kv.side_effect = lambda *args, _child=child, **kwargs: order.append(names[id(_child)])
+
+        self.harness.connector.start_load_kv(None)
+
+        self.assertEqual(order, ["pool", "other", "transfer"])
+
+    def test_the_log_line_names_the_pull(self):
+        with self.assertLogs("vllm", level="INFO") as logs:
+            self.harness.lookup(_pull_request(615))
+
+        self.assertTrue(any("359 from the pull, which starts at token 256" in line for line in logs.output))
+
+
+class TestModelsWithState(unittest.TestCase):
+    """Layers that keep a state: the decoder computes the last prompt token, so the transfer ends one token earlier."""
+
+    def test_the_push_is_asked_for_the_tokens_before_the_last_one(self):
+        harness = _Harness(pool_tokens=1279)
+        harness.connector._stateful = True
+        request = _request(1280)
+        blocks = _Blocks(1280, prefix_cached_tokens=0)
+
+        with self.assertLogs("vllm", level="INFO") as logs:
+            self.assertEqual(harness.lookup(request), (1279, True))
+        harness.allocate(request, blocks, 1279)
+
+        # The push child is told where the pushed part starts, on a block
+        # boundary, and is asked for the tokens up to one before the last.
+        # They add up to what the prefiller computes.
+        harness.transfer.get_num_new_matched_tokens.assert_called_once_with(request, 1152)
+        harness.transfer.update_state_after_alloc.assert_called_once_with(request, blocks, 127)
+        self.assertTrue(any("computes the last prompt token itself" in line for line in logs.output))
+
+    def test_the_pull_is_asked_for_the_tokens_before_the_last_one(self):
+        harness = _Harness(pool_tokens=1279)
+        harness.connector._transfer_pulls = True
+        harness.connector._stateful = True
+        request = _pull_request(1280)
+        blocks = _Blocks(1280, prefix_cached_tokens=0)
+
+        self.assertEqual(harness.lookup(request), (1279, True))
+        harness.allocate(request, blocks, 1279)
+
+        harness.transfer.get_num_new_matched_tokens.assert_called_once_with(request, 1279)
+        view = harness.child_blocks(harness.transfer)
+        self.assertEqual(view.get_unhashed_block_ids_all_groups(), [[9]])
+        self.assertEqual(harness.transfer.update_state_after_alloc.call_args.args[2], 127)
+
+    def test_without_a_pool_hit_the_whole_prompt_but_its_last_token_is_pushed(self):
+        harness = _Harness(pool_tokens=0)
+        harness.connector._stateful = True
+
+        self.assertEqual(harness.lookup(_request(129)), (128, True))
+
+        harness.transfer.get_num_new_matched_tokens.assert_called_once()
+        self.assertEqual(harness.transfer.get_num_new_matched_tokens.call_args.args[1], 0)
+
+
 class TestRequestFinished(unittest.TestCase):
     def test_plan_is_dropped_when_the_request_ends(self):
         harness = _Harness(pool_tokens=256)
@@ -445,6 +586,7 @@ class TestCanMerge(unittest.TestCase):
         transfer_name: str = "MooncakePushConnector",
         transfer_use_layerwise: bool = True,
         with_pool: bool = True,
+        group_specs: list | None = None,
     ):
         vllm_config = MagicMock()
         vllm_config.kv_transfer_config.kv_role = kv_role
@@ -463,18 +605,72 @@ class TestCanMerge(unittest.TestCase):
             }
         )
         vllm_config.kv_transfer_config.kv_connector_extra_config = {"connectors": connectors}
+        group_specs = (
+            group_specs if group_specs is not None else [mock_deps._FakeFullAttentionSpec() for _ in range(num_groups)]
+        )
         kv_cache_config = mock_deps._FakeKVCacheConfig(
-            kv_cache_groups=[mock_deps._FakeKVCacheGroupSpec() for _ in range(num_groups)]
+            kv_cache_groups=[mock_deps._FakeKVCacheGroupSpec(kv_cache_spec=spec) for spec in group_specs]
         )
         return vllm_config, kv_cache_config
 
     def _assemble(self, vllm_config: MagicMock) -> AscendMPPDMultiConnector:
         connector = AscendMPPDMultiConnector.__new__(AscendMPPDMultiConnector)
-        connector._connectors = [MagicMock(), MagicMock()]
-        children = _children_by_name(vllm_config, connector._connectors)
-        connector._pool = _first_child(children, POOL_CONNECTOR_NAMES)
-        connector._transfer = _push_child(children, vllm_config)
+        connector._connectors = [MagicMock() for _ in range(2)]
+        connector._find_children(vllm_config)
+        connector._attention_group_ids = ()
+        connector._stateful = False
         return connector
+
+    def test_mooncake_connector_v1_is_the_transfer_child(self):
+        vllm_config, kv_cache_config = self._config(transfer_name="MooncakeConnectorV1")
+        connector = self._assemble(vllm_config)
+
+        self.assertTrue(connector._transfer_pulls)
+        self.assertTrue(connector._can_merge(vllm_config, kv_cache_config))
+
+    def test_a_hybrid_model_with_one_full_attention_group_can_merge(self):
+        # A linear-attention group comes first, as in a model whose first
+        # layers are linear attention.
+        group_specs = [mock_deps._FakeMambaSpec(), mock_deps._FakeFullAttentionSpec()]
+        vllm_config, kv_cache_config = self._config(group_specs=group_specs)
+        connector = self._assemble(vllm_config)
+
+        self.assertTrue(connector._can_merge(vllm_config, kv_cache_config))
+        self.assertEqual(connector._attention_group_ids, (1,))
+        self.assertTrue(connector._stateful)
+
+    def test_a_state_group_covering_several_layers_of_one_kind(self):
+        layers = {f"layer{i}": mock_deps._FakeMambaSpec() for i in range(3)}
+        group_specs = [
+            mock_deps._FakeUniformTypeKVCacheSpecs(kv_cache_specs=layers),
+            mock_deps._FakeFullAttentionSpec(),
+        ]
+        vllm_config, kv_cache_config = self._config(group_specs=group_specs)
+        connector = self._assemble(vllm_config)
+
+        self.assertTrue(connector._can_merge(vllm_config, kv_cache_config))
+
+    def test_a_hybrid_model_with_two_full_attention_groups_cannot_merge(self):
+        group_specs = [
+            mock_deps._FakeMambaSpec(),
+            mock_deps._FakeFullAttentionSpec(),
+            mock_deps._FakeFullAttentionSpec(),
+        ]
+        vllm_config, kv_cache_config = self._config(group_specs=group_specs)
+        connector = self._assemble(vllm_config)
+
+        self.assertFalse(connector._can_merge(vllm_config, kv_cache_config))
+
+    def test_a_hybrid_model_with_a_sliding_window_group_cannot_merge(self):
+        group_specs = [
+            mock_deps._FakeMambaSpec(),
+            mock_deps._FakeFullAttentionSpec(),
+            mock_deps._FakeSlidingWindowSpec(),
+        ]
+        vllm_config, kv_cache_config = self._config(group_specs=group_specs)
+        connector = self._assemble(vllm_config)
+
+        self.assertFalse(connector._can_merge(vllm_config, kv_cache_config))
 
     def test_pool_and_push_children_can_merge(self):
         vllm_config, kv_cache_config = self._config()

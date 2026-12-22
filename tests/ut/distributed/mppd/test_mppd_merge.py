@@ -3,6 +3,7 @@
 
 # Standard
 import unittest
+from types import SimpleNamespace
 
 # First Party
 import tests.ut.distributed.mppd._env  # noqa: F401, E402
@@ -114,8 +115,16 @@ class TestPlanKVSources(unittest.TestCase):
         self.assertEqual(plan.pool_tokens, 0)
         self.assertEqual(plan.transfer_tokens, 487)
 
-    def test_pool_hit_off_the_block_boundary_is_rejected(self):
-        self.assertIsNone(plan_kv_sources(0, 200, 615, BLOCK_SIZE))
+    def test_pool_hit_off_the_block_boundary_is_merged_too(self):
+        # The transfer starts at the block boundary inside the pool part and
+        # covers the rest of that block again.
+        plan = plan_kv_sources(0, 200, 615, BLOCK_SIZE)
+
+        assert plan is not None
+        self.assertEqual(plan.pool_end, 200)
+        self.assertEqual(plan.transfer_start, 128)
+        self.assertEqual(plan.transfer_tokens, 487)
+        self.assertEqual(plan.external_tokens, 615)
 
     def test_pool_hit_past_the_prompt_is_rejected(self):
         self.assertIsNone(plan_kv_sources(0, 640, 615, BLOCK_SIZE))
@@ -132,6 +141,64 @@ class TestPlanKVSources(unittest.TestCase):
 
     def test_invalid_block_size_is_rejected(self):
         self.assertIsNone(plan_kv_sources(0, 256, 615, 0))
+
+
+class TestPlansForModelsWithState(unittest.TestCase):
+    """Models whose layers keep a state, such as linear attention: the decoder computes the last prompt token."""
+
+    def test_the_part_from_outside_ends_one_token_before_the_prompt(self):
+        plan = plan_kv_sources(0, 256, 615, BLOCK_SIZE, leave_last_token=True)
+
+        assert plan is not None
+        self.assertTrue(plan.leave_last_token)
+        self.assertEqual(plan.transfer_end, 614)
+        self.assertEqual(plan.transfer_start, 256)
+        self.assertEqual(plan.transfer_tokens, 358)
+        self.assertEqual(plan.external_tokens, 614)
+
+    def test_pool_holding_all_but_the_last_token(self):
+        # The pool reports at most one token less than the prompt, and here
+        # that count ends inside a block. The transfer starts at the block
+        # boundary and ends one token before the prompt does.
+        plan = plan_kv_sources(0, 1279, 1280, BLOCK_SIZE, leave_last_token=True)
+
+        assert plan is not None
+        self.assertEqual(plan.pool_end, 1279)
+        self.assertEqual(plan.transfer_start, 1152)
+        self.assertEqual(plan.transfer_tokens, 127)
+        self.assertEqual(plan.external_tokens, 1279)
+
+    def test_pool_hit_ending_on_the_last_block_boundary_still_transfers_a_block(self):
+        # Nothing is left for the transfer to carry, but the prefiller's
+        # state comes only with it, so the transfer takes the block before.
+        plan = plan_kv_sources(0, 128, 129, BLOCK_SIZE, leave_last_token=True)
+
+        assert plan is not None
+        self.assertEqual(plan.transfer_start, 0)
+        self.assertEqual(plan.transfer_tokens, 128)
+        self.assertEqual(plan.external_tokens, 128)
+
+    def test_prefix_cache_counts_as_held(self):
+        plan = plan_kv_sources(128, 256, 615, BLOCK_SIZE, leave_last_token=True)
+
+        assert plan is not None
+        self.assertEqual(plan.pool_end, 384)
+        self.assertEqual(plan.transfer_tokens, 230)
+        self.assertEqual(plan.external_tokens, 486)
+
+    def test_no_pool_hit_transfers_up_to_the_last_token(self):
+        plan = plan_kv_sources(0, 0, 129, BLOCK_SIZE, leave_last_token=True)
+
+        assert plan is not None
+        self.assertEqual(plan.transfer_start, 0)
+        self.assertEqual(plan.transfer_tokens, 128)
+        self.assertEqual(plan.external_tokens, 128)
+
+    def test_pool_hit_past_the_last_transferred_token_is_rejected(self):
+        self.assertIsNone(plan_kv_sources(0, 1280, 1280, BLOCK_SIZE, leave_last_token=True))
+
+    def test_a_one_token_prompt_is_rejected(self):
+        self.assertIsNone(plan_kv_sources(0, 0, 1, BLOCK_SIZE, leave_last_token=True))
 
 
 class TestTailBlocksView(unittest.TestCase):
@@ -156,6 +223,20 @@ class TestTailBlocksView(unittest.TestCase):
             view.get_unhashed_block_ids_all_groups(),
             blocks.get_unhashed_block_ids_all_groups(),
         )
+
+    def test_blocks_are_left_out_in_the_given_groups_only(self):
+        # A hybrid model has a full-attention group and a group that keeps a
+        # state. The state group has one block, and the pulled state goes
+        # into it, so no block is left out there.
+        blocks = SimpleNamespace(
+            get_unhashed_block_ids_all_groups=lambda: [[2, 3, 4], [9]],
+            get_block_ids=lambda: ([0, 1, 2, 3, 4], [9]),
+        )
+
+        view = TailBlocksView(blocks, skip_blocks=2, skip_in=(0,))
+
+        self.assertEqual(view.get_unhashed_block_ids_all_groups(), [[4], [9]])
+        self.assertEqual(view.get_block_ids(), ([0, 1, 2, 3, 4], [9]))
 
 
 if __name__ == "__main__":

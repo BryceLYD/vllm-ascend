@@ -173,7 +173,7 @@ Use `MultiConnector` to combine `MooncakeConnectorV2` with `AscendStoreConnector
 }
 ```
 
-#### Splitting one request between the pool and the push
+#### Splitting one request between the pool and the transfer
 
 The combination above pools on the prefill node only. `AscendMPPDMultiConnector` also combines the two children on the decode node: a request takes from the KV pool the prefix it finds there, and the prefiller pushes only the rest of the prompt. Use it in place of `MultiConnector` in the decode node's `--kv-transfer-config`. The prefill node keeps the two children of the configuration above, with `use_layerwise: true` on its Mooncake child, so that it pushes instead of waiting to be pulled:
 
@@ -236,6 +236,12 @@ Start the proxy with `examples/disaggregated_prefill_v1/load_balance_proxy_layer
 The push child and the pool both register the KV cache memory with the same transfer engine, by ranges that need not be identical, and the engine rejects a range that overlaps a registered one (`ERR_ADDRESS_OVERLAPPED`, reported as `ret_value=-7`). The shared registration call in `mooncake_transfer_engine.py` therefore leaves out a range that the registered ranges already cover, whichever of the two registers second. This holds for every connector that registers memory through that call, so the prefill node keeps `MultiConnector`.
 
 Limits: the split needs one full-attention KV cache group, and it inherits the limits of the layerwise push path, which is experimental; see the disaggregated-prefill design document. The push accepts the default NHD layout only when each TP rank holds exactly one KV head, which for a model with 8 KV heads means TP=8. With more KV heads per rank, both nodes need the HND layout, which the Ascend attention backend selects from the environment variable `VLLM_KV_CACHE_LAYOUT=HND`. A block's bytes depend on the layout, so keep it the same on both nodes and in the pool.
+
+Models with layers that keep a state instead of a KV per token, such as the linear-attention layers of a hybrid model, are supported when the model has one full-attention KV cache group. Their decode node computes the last prompt token itself, so the KV that comes from outside ends one token before the end of the prompt. The state comes from the prefill node with the transfer.
+
+##### Pulling instead of pushing
+
+The transfer child can also be `MooncakeConnectorV1`, with which the decode node reads the prefill node's blocks. Use it on both nodes in place of `MooncakeConnectorV2`, with the `prefill` and `decode` tensor-parallel sizes in its extra config as described in the [AscendStore KV pool guide](kv_cache_pool_ascend_store.md), and start the sequential proxy `examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py` in place of the layerwise proxy. That proxy sends each request to the prefill node first and to the decode node once the prefill node has finished it. The pool part is then not loaded while the prefill node computes. What the split still saves is that the decode node pulls only the rest of the prompt, and does not compute that rest itself.
 
 ## Performance
 

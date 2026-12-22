@@ -1,21 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Combine the KV pool and the layerwise push for one decode request.
+"""Combine the KV pool and the transfer from the prefiller for one decode request.
 
 Configure this connector like ``MultiConnector``, with an
-``AscendStoreConnector`` child and a push child: ``MooncakePushConnector``,
-or ``MooncakeConnectorV2`` with ``use_layerwise``. On the prefiller it
-behaves exactly like ``MultiConnector``. On the decoder, a request takes
-from the KV pool the prefix it finds there, and the prefiller pushes only
-the rest of the prompt, layer by layer, into the remaining blocks.
+``AscendStoreConnector`` child and a transfer child. The transfer child is
+``MooncakePushConnector``, or ``MooncakeConnectorV2`` with ``use_layerwise``,
+with which the prefiller writes into the decoder's blocks; or
+``MooncakeConnectorV1``, with which the decoder reads the prefiller's blocks.
+On the prefiller this connector behaves exactly like ``MultiConnector``. On
+the decoder, a request takes from the KV pool the prefix it finds there, and
+gets only the rest of the prompt from the prefiller.
 
-The layerwise proxy sends the request to the decoder first, so the pool
-part is loaded while the prefiller is still computing. The decoder then
-reports the pool part and the rest of the prompt as provided from outside,
-and publishes its blocks for the rest through the proxy's metaserver; the
-prefiller writes those tokens into the published blocks once it computes
-them. The push starts at the token the pool part ends at: the decoder
-tells the prefiller how many tokens it already holds, and both sides index
-their blocks by the token's position in the prompt.
+With the push child, the layerwise proxy sends the request to the decoder
+first, so the pool part is loaded while the prefiller is still computing. The
+decoder reports the pool part and the rest of the prompt as provided from
+outside, and publishes its blocks for the rest through the proxy's
+metaserver. The push starts at the block boundary where the pool part ends.
+
+With the pull child, the sequential proxy sends the request to the decoder
+once the prefiller has finished it, together with the prefiller's blocks. The
+pool-backed blocks are left out of the blocks the pull child is given, so the
+pulled KV lands in the blocks behind them.
+
+Models with layers that keep a state instead of a KV per token, such as the
+linear-attention layers of a hybrid model, are supported when the model has
+one full-attention KV cache group. The decoder then computes the last prompt
+token itself, on top of the state the prefiller transfers, and the KV that
+comes from outside ends one token before the end of the prompt.
 """
 
 from __future__ import annotations
@@ -24,7 +34,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import logger
-from vllm.v1.kv_cache_interface import FullAttentionSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, UniformTypeKVCacheSpecs
 
 # First Party
 from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import (
@@ -32,6 +42,7 @@ from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import (
 )
 from vllm_ascend.distributed.kv_transfer.mppd_merge import (
     KVSourcePlan,
+    TailBlocksView,
     plan_kv_sources,
 )
 
@@ -47,32 +58,31 @@ if TYPE_CHECKING:
 POOL_CONNECTOR_NAMES = ("AscendStoreConnector", "MooncakeConnectorStoreV1")
 PUSH_CONNECTOR_NAME = "MooncakePushConnector"
 # MooncakeConnectorV2 selects pull or push from its extra config; only the
-# push selection fits here. The pull selection leaves the request to the
+# push selection fits here. Its pull selection leaves the request to the
 # parent, whose first-hit-wins rule would recompute the pool part.
 PUSH_SELECTOR_NAME = "MooncakeConnectorV2"
+# The connector the decoder pulls with.
+PULL_CONNECTOR_NAME = "MooncakeConnectorV1"
 
 
 class AscendMPPDMultiConnector(AscendMultiConnector):
-    """A MultiConnector whose decode requests use both the KV pool and the layerwise push.
+    """A MultiConnector whose decode requests use both the KV pool and the transfer.
 
     vLLM's MultiConnector gives a request to the first child that reports a
     hit, and that child handles the whole prompt. With the KV pool first, a
     request whose prefix is in the pool never asks the prefiller for the
-    rest and recomputes it. With the push child first, the pool is ignored
-    and the prefiller sends the whole prompt.
+    rest and recomputes it. With the transfer child first, the pool is
+    ignored and the prefiller sends the whole prompt.
 
     This connector asks the KV pool first. It then reports the pool part
     and the rest of the prompt as provided from outside, so vLLM allocates
     blocks for the whole prompt and keeps the request waiting. The pool
-    child loads its part right away, while the prefiller is still
-    computing. The push child is told that the decoder already holds the
-    pool part, and publishes the decoder's blocks for the rest; the
-    prefiller writes into them layer by layer, and the request runs once
-    the push reports that it is done.
+    child loads its part, and the transfer child gets the rest from the
+    prefiller; the request runs once the transfer reports that it is done.
     """
 
-    # The push child records the request's whole block list, and the pool
-    # part is read into the first blocks of that list, so the engine has to
+    # The pool reads its part into the first blocks of the request's block
+    # list, and the push child records the whole list, so the engine has to
     # hand update_state_after_alloc the full set.
     requires_full_blocks_on_update_after_alloc = True
 
@@ -83,33 +93,51 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         kv_cache_config: KVCacheConfig,
     ) -> None:
         super().__init__(vllm_config, role, kv_cache_config)
-        children = _children_by_name(vllm_config, self._connectors)
-        self._pool = _first_child(children, POOL_CONNECTOR_NAMES)
-        self._transfer = _push_child(children, vllm_config)
+        self._find_children(vllm_config)
         # request id -> how its prompt is split, from the lookup to the allocation.
         self._plans: dict[str, KVSourcePlan] = {}
         self._block_size = vllm_config.cache_config.block_size
-        # The KV cache groups whose blocks the pool and the push fill.
+        # The KV cache groups whose blocks the pool and the transfer fill.
         self._transfer_group_ids: tuple[int, ...] = tuple(kv_cache_config.transfer_group_ids)
+        # The one KV cache group that holds a KV per token. The other groups,
+        # if there are any, keep a state.
+        self._attention_group_ids: tuple[int, ...] = ()
+        # Whether the model has groups that keep a state instead of a KV per
+        # token, as the linear-attention layers of a hybrid model do.
+        self._stateful = False
         self._merges = self._can_merge(vllm_config, kv_cache_config)
+
+    def _find_children(self, vllm_config: VllmConfig) -> None:
+        """Find the KV pool child and the transfer child among the children."""
+        children = _children_by_name(vllm_config, self._connectors)
+        self._pool = _first_child(children, POOL_CONNECTOR_NAMES)
+        self._transfer = _push_child(children, vllm_config)
+        # Whether the decoder reads the prefiller's blocks itself, instead of
+        # the prefiller writing into the decoder's.
+        self._transfer_pulls = False
+        if self._transfer is None and PULL_CONNECTOR_NAME in children:
+            self._transfer = children[PULL_CONNECTOR_NAME]
+            self._transfer_pulls = True
 
     def _can_merge(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> bool:
         """Whether both children can serve one request at the same time."""
         if self._pool is None or self._transfer is None:
             logger.info(
-                "AscendMPPDMultiConnector needs an AscendStoreConnector child and a push child "
-                "(MooncakePushConnector, or MooncakeConnectorV2 with use_layerwise). "
+                "AscendMPPDMultiConnector needs an AscendStoreConnector child and a transfer child "
+                "(MooncakePushConnector, MooncakeConnectorV2 with use_layerwise, or MooncakeConnectorV1). "
                 "It behaves as MultiConnector."
             )
             return False
 
-        groups = kv_cache_config.kv_cache_groups
-        if len(groups) != 1 or not _is_full_attention(groups[0].kv_cache_spec):
+        attention_groups, state_groups, other_groups = _split_kv_cache_groups(kv_cache_config.kv_cache_groups)
+        if len(attention_groups) != 1 or other_groups:
             logger.info(
-                "AscendMPPDMultiConnector supports models with one full-attention KV "
-                "cache group. It behaves as MultiConnector."
+                "AscendMPPDMultiConnector supports models with one full-attention KV cache group, "
+                "besides groups that keep a state. It behaves as MultiConnector."
             )
             return False
+        self._attention_group_ids = (attention_groups[0],)
+        self._stateful = bool(state_groups)
 
         extra_config = _pool_extra_config(vllm_config)
         if extra_config.get("use_layerwise", False) or extra_config.get("load_async", False):
@@ -123,7 +151,7 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         if kv_role == "kv_consumer" and not extra_config.get("enable_lookup", False):
             logger.warning(
                 "The decoder does not look up the KV pool. Set enable_lookup to true "
-                "on the AscendStoreConnector child, or every request pushes its whole "
+                "on the AscendStoreConnector child, or every request gets its whole "
                 "prompt from the prefiller."
             )
         return True
@@ -131,19 +159,23 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
     def _merges_request(self, request: Request) -> bool:
         """Whether the request's prompt is split between both children.
 
-        Only requests of the layerwise push path qualify: the proxy sends
-        them to the decoder first, so their ``kv_transfer_params`` carry a
-        metaserver endpoint besides ``do_remote_prefill``. The prefiller's
-        requests carry ``do_remote_decode`` and take the parent's path.
+        Only the decoder's requests qualify. They carry ``do_remote_prefill``,
+        and what tells the transfer child where the prefiller's blocks are.
+        With the push child that is a metaserver endpoint: the layerwise
+        proxy sends the request to the decoder first. With the pull child
+        that is the prefiller's block ids: the sequential proxy sends the
+        request to the decoder once the prefiller has finished it. The
+        prefiller's own requests carry ``do_remote_decode`` and take the
+        parent's path.
         """
         params = request.kv_transfer_params
-        return (
-            self._merges
-            and bool(params)
-            and bool(params.get("do_remote_prefill"))
-            and bool(params.get("metaserver"))
-            and bool(request.prompt_token_ids)
-        )
+        if not self._merges or not params or not request.prompt_token_ids:
+            return False
+        if not params.get("do_remote_prefill"):
+            return False
+        if self._transfer_pulls:
+            return bool(params.get("remote_block_ids"))
+        return bool(params.get("metaserver"))
 
     ############################################################
     # Scheduler side methods
@@ -155,32 +187,48 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
 
         assert self._pool is not None
         pool_tokens, _ = self._pool.get_num_new_matched_tokens(request, num_computed_tokens)
-        plan = plan_kv_sources(num_computed_tokens, pool_tokens, len(request.prompt_token_ids), self._block_size)
+        plan = plan_kv_sources(
+            num_computed_tokens,
+            pool_tokens,
+            len(request.prompt_token_ids),
+            self._block_size,
+            leave_last_token=self._stateful,
+        )
         if plan is None:
             return super().get_num_new_matched_tokens(request, num_computed_tokens)
         self._plans[request.request_id] = plan
-        # The push path itself logs nothing unless it fails, so say here how
-        # the prompt was split.
+        # The transfer path itself logs nothing unless it fails, so say here
+        # how the prompt was split.
         logger.info(
-            "AscendMPPDMultiConnector: request %s takes %d tokens from the KV pool and %d from the push, "
-            "which starts at token %d",
+            "AscendMPPDMultiConnector: request %s takes %d tokens from the KV pool and %d from the %s, "
+            "which starts at token %d%s",
             request.request_id,
             plan.pool_tokens,
             plan.transfer_tokens,
+            "pull" if self._transfer_pulls else "push",
             plan.transfer_start,
+            ", and computes the last prompt token itself" if plan.leave_last_token else "",
         )
 
         assert self._transfer is not None
+        if self._transfer_pulls:
+            # The pull connector pairs the decoder's free blocks with the
+            # prefiller's blocks that follow the tokens it is told the
+            # decoder already holds. Telling it where the pool part ends
+            # makes the pull start in the block the pool part ends in.
+            self._transfer.get_num_new_matched_tokens(request, plan.pool_end)
+            return plan.external_tokens, plan.loads_async
+
         # The push child notes how many tokens the decoder already holds, and
         # the prefiller writes from that token on, in whole blocks. It is told
         # where the pushed part starts, not where the pool part ends: the
         # pushed part starts on a block boundary, so this number and the
-        # tokens the push is asked for add up to the length of the prompt.
-        # The prefiller announces that it is done once it has written that
-        # many tokens, which it can only do when the two add up to the
-        # prompt's length: a pool part that ends inside a block would ask for
-        # more tokens than the prefiller computes. The tokens of that block
-        # are then written by the pool and by the push alike.
+        # tokens the push is asked for add up to the part provided from
+        # outside. The prefiller announces that it is done once it has
+        # written that many tokens, which it can only do when the two add up:
+        # a pool part that ends inside a block would ask for more tokens than
+        # the prefiller computes. The tokens of that block are then written
+        # by the pool and by the push alike.
         self._transfer.get_num_new_matched_tokens(request, plan.transfer_start)
         return plan.external_tokens, plan.loads_async
 
@@ -204,12 +252,27 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
             plan.pool_tokens,
         )
 
-        # The push child takes the same blocks, unfiltered: it records the
-        # request's whole block list and indexes it by token position, so
-        # the blocks behind the pool part are the ones the prefiller writes.
+        if self._transfer_pulls:
+            # Leave the pool-backed blocks out, so the pulled KV lands in the
+            # blocks behind them. When the pool part ends inside a block, the
+            # pull takes that whole block, so it is left in the view. The
+            # blocks of the groups that keep a state stay in the view too:
+            # the prefiller's state is pulled into the request's one block of
+            # such a group.
+            blocks_for_transfer = TailBlocksView(
+                blocks,
+                plan.pool_tokens // self._block_size,
+                skip_in=self._attention_group_ids,
+            )
+        else:
+            # The push child takes the same blocks, unfiltered: it records the
+            # request's whole block list and indexes it by token position, so
+            # the blocks behind the pool part are the ones the prefiller
+            # writes.
+            blocks_for_transfer = blocks
         self._transfer.update_state_after_alloc(
             request,
-            blocks,
+            blocks_for_transfer,
             plan.transfer_tokens,
         )
 
@@ -220,8 +283,9 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         for KV, and leaves the blocks of these groups unzeroed. The parent
         asks the child that claimed the request in its
         get_num_new_matched_tokens, which a merged request bypasses. The pool
-        and the push fill every group of a merged request, as a plain transfer
-        does, so every group that takes part in transfers is returned.
+        and the transfer fill every group of a merged request, as a plain
+        transfer does, so every group that takes part in transfers is
+        returned.
         """
         if request.request_id not in self._plans:
             return super().get_loaded_kv_cache_group_ids(request)
@@ -240,8 +304,6 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
     ############################################################
 
     def start_load_kv(self, forward_context, **kwargs: Any) -> None:
-        # The push child hands its work to threads of its own, so starting
-        # it first lets the pool load move data at the same time.
         for connector in self._connectors_in_load_order():
             connector.start_load_kv(forward_context, **kwargs)
 
@@ -249,7 +311,16 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         """The children in the order this connector calls their start_load_kv."""
         if self._transfer is None:
             return list(self._connectors)
-        return [self._transfer] + [c for c in self._connectors if c is not self._transfer]
+        others = [c for c in self._connectors if c is not self._transfer]
+        if self._transfer_pulls:
+            # The pool loads first. Its load is synchronous, so a state it
+            # writes into the request's block of a group that keeps a state
+            # is in place before the pull reads the prefiller's state into
+            # the same block.
+            return others + [self._transfer]
+        # The push child hands its work to threads of its own, so starting
+        # it first lets the pool load move data at the same time.
+        return [self._transfer] + others
 
 
 def _children_by_name(vllm_config: VllmConfig, connectors: list) -> dict[str, Any]:
@@ -293,17 +364,48 @@ def _push_child(children: dict[str, Any], vllm_config: VllmConfig) -> Any:
     return None
 
 
+def _split_kv_cache_groups(groups: list[Any]) -> tuple[list[int], list[int], list[int]]:
+    """Sort the KV cache groups into full-attention, state-keeping and other groups.
+
+    Returns their indices. A model fits this connector when it has exactly
+    one full-attention group and no other group that is not a state group.
+    """
+    attention: list[int] = []
+    state: list[int] = []
+    other: list[int] = []
+    for index, group in enumerate(groups):
+        spec = group.kv_cache_spec
+        if _is_state(spec):
+            state.append(index)
+        elif _is_full_attention(spec):
+            attention.append(index)
+        else:
+            other.append(index)
+    return attention, state, other
+
+
+def _specs_of(kv_cache_spec: Any) -> list[Any]:
+    """The specs of a KV cache group's layers."""
+    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+        return list(kv_cache_spec.kv_cache_specs.values())
+    return [kv_cache_spec]
+
+
 def _is_full_attention(kv_cache_spec: Any) -> bool:
     """Whether a KV cache group's spec is plain full attention for every layer.
 
     Compressed attention is left out: the KV pool counts its hits in units
-    that differ from the block size the push child works with.
+    that differ from the block size the transfer child works with.
     """
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        specs = list(kv_cache_spec.kv_cache_specs.values())
-    else:
-        specs = [kv_cache_spec]
-    return all(isinstance(spec, FullAttentionSpec) and getattr(spec, "compress_ratio", 1) == 1 for spec in specs)
+    return all(
+        isinstance(spec, FullAttentionSpec) and getattr(spec, "compress_ratio", 1) == 1
+        for spec in _specs_of(kv_cache_spec)
+    )
+
+
+def _is_state(kv_cache_spec: Any) -> bool:
+    """Whether a KV cache group's layers keep a state instead of a KV per token."""
+    return all(isinstance(spec, MambaSpec) for spec in _specs_of(kv_cache_spec))
 
 
 def _pool_extra_config(vllm_config: VllmConfig) -> dict[str, Any]:
