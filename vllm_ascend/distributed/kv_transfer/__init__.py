@@ -112,6 +112,12 @@ def register_connector():
     )
 
     KVConnectorFactory.register_connector(
+        "AscendTimedMultiConnector",
+        "vllm_ascend.distributed.kv_transfer.ascend_timed_multi_connector",
+        "AscendTimedMultiConnector",
+    )
+
+    KVConnectorFactory.register_connector(
         "MooncakeHybridConnector",
         "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector",
         "MooncakeConnector",

@@ -1,0 +1,208 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for AscendTimedMultiConnector, which logs the points of each request's path."""
+
+# Standard
+import time
+import unittest
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+# First Party
+import tests.ut.distributed.timed_multi_connector._env  # noqa: F401, E402
+from vllm_ascend.distributed.kv_transfer.ascend_timed_multi_connector import (
+    AscendTimedMultiConnector,
+)
+
+# The class this connector inherits from, which provides the MultiConnector
+# behavior it passes everything on to.
+_PARENT = AscendTimedMultiConnector.__mro__[1]
+_METASERVER = "http://10.0.0.1:9000/v1/metaserver"
+
+
+class _Pool:
+    """A child that stands in for the KV pool connector."""
+
+    def __init__(self) -> None:
+        self.start_load_kv = MagicMock()
+
+
+class _Push:
+    """A child that stands in for the push connector."""
+
+    def __init__(self) -> None:
+        self.start_load_kv = MagicMock()
+
+
+def _decoder_request() -> MagicMock:
+    """A request as the layerwise proxy sends it to the decoder."""
+    request = MagicMock()
+    request.request_id = "req-1"
+    request.kv_transfer_params = {"do_remote_prefill": True, "metaserver": _METASERVER}
+    return request
+
+
+def _prefiller_request() -> MagicMock:
+    """A request as the layerwise proxy sends it to the prefiller."""
+    request = _decoder_request()
+    request.kv_transfer_params = {"do_remote_decode": True}
+    return request
+
+
+def _output(recving: frozenset[str] = frozenset(), sending: frozenset[str] = frozenset()) -> MagicMock:
+    """What the workers report to the scheduler about finished transfers."""
+    output = MagicMock()
+    output.finished_recving = set(recving)
+    output.finished_sending = set(sending)
+    return output
+
+
+class _Harness:
+    """A connector with a push child and a KV pool child."""
+
+    def __init__(self) -> None:
+        self.connector = AscendTimedMultiConnector.__new__(AscendTimedMultiConnector)
+        self.pool = _Pool()
+        self.push = _Push()
+        self.connector._connectors = [self.push, self.pool]
+        self.connector._timelines = {}
+
+    def lookup(self, request: MagicMock, num_computed_tokens: int = 0) -> tuple[int, bool]:
+        return self.connector.get_num_new_matched_tokens(request, num_computed_tokens)
+
+    def allocate(self, request: MagicMock, num_external_tokens: int) -> None:
+        self.connector.update_state_after_alloc(request, "blocks", num_external_tokens)
+
+
+class TestTimelines(unittest.TestCase):
+    """Each request leaves one line with the time it reached each point of its path."""
+
+    def _decoder_request(self, harness: _Harness) -> MagicMock:
+        request = _decoder_request()
+        with (
+            patch.object(_PARENT, "get_num_new_matched_tokens", return_value=(615, True)),
+            patch.object(_PARENT, "update_state_after_alloc"),
+        ):
+            harness.lookup(request)
+            harness.allocate(request, 615)
+        return request
+
+    def test_decoder_line_is_logged_once_at_the_first_step(self):
+        harness = _Harness()
+        self._decoder_request(harness)
+        step = MagicMock()
+        step.num_scheduled_tokens = {"req-1": 615}
+
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            patch.object(_PARENT, "build_connector_meta", return_value="metadata", create=True),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.update_connector_output(_output(recving={"req-1"}))
+            self.assertEqual(harness.connector.build_connector_meta(step), "metadata")
+            harness.connector.build_connector_meta(step)
+
+        lines = [line for line in logs.output if "timings of request req-1 on the decoder" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"lookup \d+ ms; allocated \d+ ms after the lookup")
+        self.assertRegex(lines[0], r"kv ready \d+ ms after the allocation")
+        self.assertRegex(lines[0], r"first step \d+ ms after that; in all \d+ ms")
+
+    def test_decoder_line_waits_for_the_kv(self):
+        harness = _Harness()
+        self._decoder_request(harness)
+
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            self.assertNoLogs("vllm", level="INFO"),
+        ):
+            harness.connector.update_connector_output(_output())
+
+    def test_prefiller_line_is_logged_when_the_sending_finishes(self):
+        harness = _Harness()
+        request = _prefiller_request()
+        with (
+            patch.object(_PARENT, "get_num_new_matched_tokens", return_value=(0, False)),
+            patch.object(_PARENT, "update_state_after_alloc"),
+            patch.object(_PARENT, "request_finished_all_groups", return_value=(True, None)) as fallback,
+            self.assertNoLogs("vllm", level="INFO"),
+        ):
+            harness.lookup(request)
+            harness.allocate(request, 0)
+            # The request finishing is not the end of its sending.
+            self.assertEqual(harness.connector.request_finished_all_groups(request, ([0, 1],)), (True, None))
+
+        fallback.assert_called_once_with(request, ([0, 1],))
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.update_connector_output(_output(sending={"req-1"}))
+
+        lines = [line for line in logs.output if "timings of request req-1 on the prefiller" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"prefill finished \d+ ms after the allocation")
+        self.assertRegex(lines[0], r"sending finished \d+ ms after the prefill")
+        self.assertEqual(harness.connector._timelines, {})
+
+    def test_prefiller_line_is_logged_at_the_end_when_nothing_is_left_to_send(self):
+        harness = _Harness()
+        request = _prefiller_request()
+
+        with (
+            patch.object(_PARENT, "get_num_new_matched_tokens", return_value=(0, False)),
+            patch.object(_PARENT, "request_finished_all_groups", return_value=(False, None)),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.lookup(request)
+            harness.connector.request_finished_all_groups(request, ([0, 1],))
+
+        lines = [line for line in logs.output if "timings of request req-1 on the prefiller" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("sending finished not reached", lines[0])
+        self.assertEqual(harness.connector._timelines, {})
+
+    def test_decoder_timeline_is_dropped_when_the_request_ends(self):
+        harness = _Harness()
+        request = self._decoder_request(harness)
+        self.assertEqual(list(harness.connector._timelines), ["req-1"])
+
+        with patch.object(_PARENT, "request_finished_all_groups", return_value=(False, None)):
+            harness.connector.request_finished_all_groups(request, ([0, 1],))
+
+        self.assertEqual(harness.connector._timelines, {})
+
+
+class TestStartLoad(unittest.TestCase):
+    def test_a_child_that_takes_time_is_logged(self):
+        # A child that loads synchronously keeps the worker until its read
+        # is over, so the worker says how long each child took.
+        harness = _Harness()
+        harness.pool.start_load_kv.side_effect = lambda *args, **kwargs: time.sleep(0.005)
+
+        with self.assertLogs("vllm", level="INFO") as logs:
+            harness.connector.start_load_kv(None)
+
+        lines = [line for line in logs.output if "start_load_kv kept the worker for" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"_Pool [1-9]\d* ms")
+        self.assertNotIn("_Push", lines[0])
+
+    def test_children_that_return_at_once_are_not_logged(self):
+        harness = _Harness()
+
+        with self.assertNoLogs("vllm", level="INFO"):
+            harness.connector.start_load_kv(None)
+
+    def test_the_children_are_called_in_the_configured_order(self):
+        harness = _Harness()
+        order: list[Any] = []
+        for child in (harness.push, harness.pool):
+            child.start_load_kv.side_effect = lambda *args, _child=child, **kwargs: order.append(_child)
+
+        harness.connector.start_load_kv(None)
+
+        self.assertEqual(order, [harness.push, harness.pool])
+
+
+if __name__ == "__main__":
+    unittest.main()

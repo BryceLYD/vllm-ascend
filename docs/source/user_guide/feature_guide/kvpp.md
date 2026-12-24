@@ -173,6 +173,17 @@ Use `MultiConnector` to combine `MooncakeConnectorV2` with `AscendStoreConnector
 }
 ```
 
+The push child and the pool both register the KV cache memory with the same transfer engine when the pool uses the `mooncake` backend, by ranges that need not be identical, and the engine rejects a range that overlaps a registered one (`ERR_ADDRESS_OVERLAPPED`, reported as `ret_value=-7`). The shared registration call in `mooncake_transfer_engine.py` therefore leaves out a range that the registered ranges already cover, whichever of the two registers second.
+
+To see where a request's time goes, configure `AscendTimedMultiConnector` in place of `MultiConnector`. It behaves the same and writes one `INFO` line per request on each node: on the decode node when the request takes its first step, on the prefill node when the request's sending is over.
+
+```text
+AscendTimedMultiConnector: timings of request <id> on the decoder: seen at 1766477717.123; lookup 15 ms; allocated 1 ms after the lookup; kv ready 180 ms after the allocation; first step 62 ms after that; in all 258 ms
+AscendTimedMultiConnector: timings of request <id> on the prefiller: seen at 1766477717.190; lookup 12 ms; allocated 2 ms after the lookup; prefill finished 95 ms after the allocation; sending finished 40 ms after the prefill; in all 149 ms
+```
+
+Each time counts from the point before it, and `seen at` is a Unix time in seconds, so the lines of the two nodes can be put on one timeline once their clock offset is known. A worker adds `AscendTimedMultiConnector: start_load_kv kept the worker for AscendStoreConnector 210 ms` whenever a child's `start_load_kv` took at least a millisecond.
+
 ## Performance
 
 The following measurements of GLM-5.2 on 950DT Products show the impact on cache capacity, time to first token (TTFT), and prefill throughput. The single-node and dual-node deployments use different quantized weights; compare KVPP on and off within each deployment.
