@@ -235,6 +235,15 @@ Start the proxy with `examples/disaggregated_prefill_v1/load_balance_proxy_layer
 
 The push child and the pool both register the KV cache memory with the same transfer engine, by ranges that need not be identical, and the engine rejects a range that overlaps a registered one (`ERR_ADDRESS_OVERLAPPED`, reported as `ret_value=-7`). The shared registration call in `mooncake_transfer_engine.py` therefore leaves out a range that the registered ranges already cover, whichever of the two registers second. This holds for every connector that registers memory through that call, so the prefill node keeps `MultiConnector`.
 
+Where a request's time goes: the connector writes one `INFO` line for each request on each node. On the decode node it is written when the request takes its first step, on the prefill node when the request's sending is over:
+
+```text
+AscendMPPDMultiConnector: timings of request <id> on the decoder: seen at 1766477717.123; lookup 15 ms; allocated 1 ms after the lookup; kv ready 180 ms after the allocation; first step 62 ms after that; in all 258 ms
+AscendMPPDMultiConnector: timings of request <id> on the prefiller: seen at 1766477717.190; lookup 12 ms; allocated 2 ms after the lookup; prefill finished 95 ms after the allocation; sending finished 40 ms after the prefill; in all 149 ms
+```
+
+Each time counts from the point before it, and `seen at` is a Unix time in seconds, so the lines of the two nodes can be put on one timeline once their clock offset is known. `kv ready` is when the push reported the request done. The pool child loads synchronously while the prefiller computes, and the worker runs nothing else during that read; a worker therefore adds `AscendMPPDMultiConnector: start_load_kv kept the worker for the KV pool child 210 ms` whenever a child's `start_load_kv` took at least a millisecond.
+
 Limits: the split needs one full-attention KV cache group, and it inherits the limits of the layerwise push path, which is experimental; see the disaggregated-prefill design document. The push accepts the default NHD layout only when each TP rank holds exactly one KV head, which for a model with 8 KV heads means TP=8. With more KV heads per rank, both nodes need the HND layout, which the Ascend attention backend selects from the environment variable `VLLM_KV_CACHE_LAYOUT=HND`. A block's bytes depend on the layout, so keep it the same on both nodes and in the pool.
 
 ## Performance

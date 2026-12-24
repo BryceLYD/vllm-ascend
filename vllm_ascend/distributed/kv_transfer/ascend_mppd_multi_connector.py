@@ -16,11 +16,18 @@ prefiller writes those tokens into the published blocks once it computes
 them. The push starts at the token the pool part ends at: the decoder
 tells the prefiller how many tokens it already holds, and both sides index
 their blocks by the token's position in the prompt.
+
+Each request leaves one line with the time it reached each point of its
+path, on the prefiller and on the decoder: the lookup, the allocation, the
+prefill, the end of the sending, the arrival of the KV and the first step.
+A worker also says how long a step's ``start_load_kv`` kept it, which is
+how long the KV pool child read synchronously.
 """
 
 from __future__ import annotations
 
-# Third Party
+# Standard
+import time
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import logger
@@ -32,6 +39,7 @@ from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import (
 )
 from vllm_ascend.distributed.kv_transfer.mppd_merge import (
     KVSourcePlan,
+    RequestTimeline,
     plan_kv_sources,
 )
 
@@ -40,7 +48,11 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import (
         KVConnectorRole,
     )
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiKVConnectorMetadata,
+    )
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -88,6 +100,8 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         self._transfer = _push_child(children, vllm_config)
         # request id -> how its prompt is split, from the lookup to the allocation.
         self._plans: dict[str, KVSourcePlan] = {}
+        # request id -> when this engine reached each point of its path.
+        self._timelines: dict[str, RequestTimeline] = {}
         self._block_size = vllm_config.cache_config.block_size
         # The KV cache groups whose blocks the pool and the push fill.
         self._transfer_group_ids: tuple[int, ...] = tuple(kv_cache_config.transfer_group_ids)
@@ -150,11 +164,16 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
     ############################################################
 
     def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
+        timeline = self._timeline(request)
         if not self._merges_request(request):
-            return super().get_num_new_matched_tokens(request, num_computed_tokens)
+            try:
+                return super().get_num_new_matched_tokens(request, num_computed_tokens)
+            finally:
+                timeline.mark("lookup", time.time())
 
         assert self._pool is not None
         pool_tokens, _ = self._pool.get_num_new_matched_tokens(request, num_computed_tokens)
+        timeline.mark("lookup", time.time())
         plan = plan_kv_sources(num_computed_tokens, pool_tokens, len(request.prompt_token_ids), self._block_size)
         if plan is None:
             return super().get_num_new_matched_tokens(request, num_computed_tokens)
@@ -185,6 +204,9 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         return plan.external_tokens, plan.loads_async
 
     def update_state_after_alloc(self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int) -> None:
+        timeline = self._timelines.get(request.request_id)
+        if timeline is not None:
+            timeline.mark("allocated", time.time())
         plan = self._plans.pop(request.request_id, None)
         if plan is None:
             super().update_state_after_alloc(request, blocks, num_external_tokens)
@@ -233,7 +255,68 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         self._plans.pop(request.request_id, None)
+        # The request ends here on the decoder, whose line was logged at its
+        # first step. On the prefiller the engine reports the end of the
+        # sending after this call, so its line waits for that.
+        timeline = self._timelines.get(request.request_id)
+        if timeline is not None:
+            timeline.mark("finished", time.time())
+            if timeline.side == RequestTimeline.DECODER or "sending finished" in timeline.points:
+                del self._timelines[request.request_id]
+                if timeline.side == RequestTimeline.PREFILLER:
+                    self._log_timeline(request.request_id, timeline)
         return super().request_finished_all_groups(request, block_ids)
+
+    def build_connector_meta(self, scheduler_output: SchedulerOutput) -> MultiKVConnectorMetadata:
+        metadata = super().build_connector_meta(scheduler_output)
+        # A request's first step is the last point of a decoder's timeline.
+        scheduled = getattr(scheduler_output, "num_scheduled_tokens", None)
+        if isinstance(scheduled, dict):
+            now = time.time()
+            for req_id in scheduled:
+                timeline = self._timelines.get(req_id)
+                if timeline is not None and "first step" not in timeline.points:
+                    timeline.mark("first step", now)
+                    if timeline.side == RequestTimeline.DECODER:
+                        self._log_timeline(req_id, timeline)
+        return metadata
+
+    def update_connector_output(self, connector_output: Any) -> None:
+        super().update_connector_output(connector_output)
+        now = time.time()
+        for req_id in connector_output.finished_recving or ():
+            timeline = self._timelines.get(req_id)
+            if timeline is not None:
+                timeline.mark("kv ready", now)
+        for req_id in connector_output.finished_sending or ():
+            timeline = self._timelines.get(req_id)
+            if timeline is not None:
+                timeline.mark("sending finished", now)
+                if "finished" in timeline.points:
+                    del self._timelines[req_id]
+                    self._log_timeline(req_id, timeline)
+
+    def _timeline(self, request: Request) -> RequestTimeline:
+        """The request's timeline, started when the scheduler first sees the request here.
+
+        A request the layerwise proxy sends carries ``do_remote_prefill`` and
+        is a decoder's; every other request is a prefiller's.
+        """
+        timeline = self._timelines.get(request.request_id)
+        if timeline is None:
+            params = request.kv_transfer_params
+            side = RequestTimeline.DECODER if params and params.get("do_remote_prefill") else RequestTimeline.PREFILLER
+            timeline = RequestTimeline(side, time.time())
+            self._timelines[request.request_id] = timeline
+        return timeline
+
+    def _log_timeline(self, request_id: str, timeline: RequestTimeline) -> None:
+        logger.info(
+            "AscendMPPDMultiConnector: timings of request %s on the %s: %s",
+            request_id,
+            timeline.side,
+            timeline.describe(),
+        )
 
     ############################################################
     # Worker side methods
@@ -241,9 +324,26 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
 
     def start_load_kv(self, forward_context, **kwargs: Any) -> None:
         # The push child hands its work to threads of its own, so starting
-        # it first lets the pool load move data at the same time.
-        for connector in self._connectors_in_load_order():
+        # it first lets the pool load move data at the same time. A pool
+        # child that loads synchronously returns once its read is over, so
+        # the time each child takes says how long the worker was kept.
+        started = time.perf_counter()
+        kept: list[str] = []
+        for index, connector in enumerate(self._connectors_in_load_order()):
             connector.start_load_kv(forward_context, **kwargs)
+            ended = time.perf_counter()
+            if ended - started >= 0.001:
+                kept.append(f"{self._child_name(connector, index)} {round((ended - started) * 1000)} ms")
+            started = ended
+        if kept:
+            logger.info("AscendMPPDMultiConnector: start_load_kv kept the worker for %s", ", ".join(kept))
+
+    def _child_name(self, connector: Any, index: int) -> str:
+        if connector is getattr(self, "_transfer", None):
+            return "the push child"
+        if connector is getattr(self, "_pool", None):
+            return "the KV pool child"
+        return f"child {index}"
 
     def _connectors_in_load_order(self) -> list:
         """The children in the order this connector calls their start_load_kv."""

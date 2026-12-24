@@ -2,6 +2,7 @@
 """Unit tests for AscendMPPDMultiConnector, which combines the KV pool and the layerwise push."""
 
 # Standard
+import time
 import unittest
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -71,6 +72,7 @@ class _Harness:
         self.connector._pool = self.pool
         self.connector._transfer = self.transfer
         self.connector._plans = {}
+        self.connector._timelines = {}
         self.connector._block_size = BLOCK_SIZE
         self.connector._transfer_group_ids = (0,)
         self.connector._merges = True
@@ -426,6 +428,118 @@ class TestStartLoad(unittest.TestCase):
         harness.connector.start_load_kv(None)
 
         self.assertEqual(order, ["pool", "other", "transfer"])
+
+    def test_a_child_that_takes_time_is_logged(self):
+        # A pool child that loads synchronously keeps the worker until its
+        # read is over, so the worker says how long each child took.
+        harness = _Harness(pool_tokens=256)
+        harness.pool.start_load_kv.side_effect = lambda *args, **kwargs: time.sleep(0.005)
+
+        with self.assertLogs("vllm", level="INFO") as logs:
+            harness.connector.start_load_kv(None)
+
+        lines = [line for line in logs.output if "start_load_kv kept the worker for" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"the KV pool child [1-9]\d* ms")
+        self.assertNotIn("the push child", lines[0])
+
+    def test_children_that_return_at_once_are_not_logged(self):
+        harness = _Harness(pool_tokens=256)
+
+        with self.assertNoLogs("vllm", level="INFO"):
+            harness.connector.start_load_kv(None)
+
+
+class TestTimelines(unittest.TestCase):
+    """Each request leaves one line with the time it reached each point of its path."""
+
+    @staticmethod
+    def _output(recving: set[str] = frozenset(), sending: set[str] = frozenset()) -> MagicMock:
+        output = MagicMock()
+        output.finished_recving = set(recving)
+        output.finished_sending = set(sending)
+        return output
+
+    @staticmethod
+    def _decoder_request(harness: _Harness) -> MagicMock:
+        request = _request(615)
+        harness.lookup(request)
+        harness.allocate(request, _Blocks(615, prefix_cached_tokens=0), 615)
+        return request
+
+    def test_decoder_line_is_logged_once_at_the_first_step(self):
+        harness = _Harness(pool_tokens=256)
+        self._decoder_request(harness)
+        step = MagicMock()
+        step.num_scheduled_tokens = {"req-1": 615}
+
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            patch.object(_PARENT, "build_connector_meta", return_value="metadata", create=True),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.update_connector_output(self._output(recving={"req-1"}))
+            self.assertEqual(harness.connector.build_connector_meta(step), "metadata")
+            harness.connector.build_connector_meta(step)
+
+        lines = [line for line in logs.output if "timings of request req-1 on the decoder" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"lookup \d+ ms; allocated \d+ ms after the lookup")
+        self.assertRegex(lines[0], r"kv ready \d+ ms after the allocation")
+        self.assertRegex(lines[0], r"first step \d+ ms after that; in all \d+ ms")
+
+    def test_decoder_line_waits_for_the_kv(self):
+        harness = _Harness(pool_tokens=256)
+        self._decoder_request(harness)
+
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            self.assertNoLogs("vllm", level="INFO"),
+        ):
+            harness.connector.update_connector_output(self._output())
+
+    def test_prefiller_line_is_logged_when_the_sending_finishes(self):
+        harness = _Harness(pool_tokens=0)
+        request = _request(615)
+        request.kv_transfer_params = {"do_remote_decode": True}
+        with (
+            patch.object(_PARENT, "get_num_new_matched_tokens", return_value=(0, False)),
+            patch.object(_PARENT, "update_state_after_alloc"),
+            patch.object(_PARENT, "update_connector_output", create=True),
+            patch.object(_PARENT, "request_finished_all_groups", return_value=(True, None)) as fallback,
+            self.assertNoLogs("vllm", level="INFO"),
+        ):
+            harness.lookup(request)
+            harness.allocate(request, _Blocks(615, prefix_cached_tokens=0), 0)
+            # The request finishing is not the end of its sending.
+            self.assertEqual(
+                harness.connector.request_finished_all_groups(request, ([0, 1],)),
+                (True, None),
+            )
+
+        fallback.assert_called_once_with(request, ([0, 1],))
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.update_connector_output(self._output(sending={"req-1"}))
+
+        fallback.assert_called_once_with(request, ([0, 1],))
+        lines = [line for line in logs.output if "timings of request req-1 on the prefiller" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"prefill finished \d+ ms after the allocation")
+        self.assertRegex(lines[0], r"sending finished \d+ ms after the prefill")
+        self.assertEqual(harness.connector._timelines, {})
+
+    def test_decoder_timeline_is_dropped_when_the_request_ends(self):
+        harness = _Harness(pool_tokens=256)
+        request = self._decoder_request(harness)
+        self.assertEqual(list(harness.connector._timelines), ["req-1"])
+
+        with patch.object(_PARENT, "request_finished_all_groups", return_value=(False, None)):
+            harness.connector.request_finished_all_groups(request, ([0, 1],))
+
+        self.assertEqual(harness.connector._timelines, {})
 
 
 class TestClassFlags(unittest.TestCase):
