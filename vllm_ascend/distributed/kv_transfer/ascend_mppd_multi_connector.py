@@ -255,17 +255,21 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         self._plans.pop(request.request_id, None)
-        # The request ends here on the decoder, whose line was logged at its
-        # first step. On the prefiller the engine reports the end of the
-        # sending after this call, so its line waits for that.
+        result = super().request_finished_all_groups(request, block_ids)
         timeline = self._timelines.get(request.request_id)
         if timeline is not None:
             timeline.mark("finished", time.time())
-            if timeline.side == RequestTimeline.DECODER or "sending finished" in timeline.points:
+            # The decoder's line was logged at its first step. A prefiller's
+            # line waits for the end of its sending, which the engine reports
+            # after this call, unless nothing is left to send.
+            waits_for_sending = (
+                result[0] and timeline.side == RequestTimeline.PREFILLER and "sending finished" not in timeline.points
+            )
+            if not waits_for_sending:
                 del self._timelines[request.request_id]
                 if timeline.side == RequestTimeline.PREFILLER:
                     self._log_timeline(request.request_id, timeline)
-        return super().request_finished_all_groups(request, block_ids)
+        return result
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> MultiKVConnectorMetadata:
         metadata = super().build_connector_meta(scheduler_output)

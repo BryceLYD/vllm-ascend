@@ -531,6 +531,24 @@ class TestTimelines(unittest.TestCase):
         self.assertRegex(lines[0], r"sending finished \d+ ms after the prefill")
         self.assertEqual(harness.connector._timelines, {})
 
+    def test_prefiller_line_is_logged_at_the_end_when_nothing_is_left_to_send(self):
+        harness = _Harness(pool_tokens=0)
+        request = _request(615)
+        request.kv_transfer_params = {"do_remote_decode": True}
+
+        with (
+            patch.object(_PARENT, "get_num_new_matched_tokens", return_value=(0, False)),
+            patch.object(_PARENT, "request_finished_all_groups", return_value=(False, None)),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.lookup(request)
+            harness.connector.request_finished_all_groups(request, ([0, 1],))
+
+        lines = [line for line in logs.output if "timings of request req-1 on the prefiller" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("sending finished not reached", lines[0])
+        self.assertEqual(harness.connector._timelines, {})
+
     def test_decoder_timeline_is_dropped_when_the_request_ends(self):
         harness = _Harness(pool_tokens=256)
         request = self._decoder_request(harness)
