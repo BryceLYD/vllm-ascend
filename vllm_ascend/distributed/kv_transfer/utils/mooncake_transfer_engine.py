@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import numpy as np
@@ -129,6 +129,21 @@ class GlobalTE:
                     self.transfer_engine = engine
         return self.transfer_engine
 
+    @staticmethod
+    def _is_covered(start: int, end: int, registered: Iterable[tuple[int, int]]) -> bool:
+        """Whether the registered ranges together cover ``[start, end)`` without a gap."""
+        cursor = start
+        for address, length in sorted(registered):
+            if address >= end or address + length <= cursor:
+                continue
+            # The ranges are sorted, so nothing fills a gap before this one.
+            if address > cursor:
+                return False
+            cursor = address + length
+            if cursor >= end:
+                return True
+        return cursor >= end
+
     def register_buffer(self, ptrs: list[int], sizes: list[int]):
         with self.register_buffer_lock:
             assert self.transfer_engine is not None, "Transfer engine must be initialized"
@@ -139,6 +154,13 @@ class GlobalTE:
             for ptr, size in zip(ptrs, sizes):
                 ptr, size = int(ptr), int(size)
                 if (ptr, size) in known_regions:
+                    continue
+                # Two connectors may register the same memory by ranges that
+                # are not identical, for example the KV cache by its configured
+                # tensors and by the tensors' addresses. The engine rejects a
+                # range that overlaps a registered one, so a range the
+                # registered ranges already cover is left to them.
+                if size > 0 and self._is_covered(ptr, ptr + size, known_regions):
                     continue
                 ret_value = self.transfer_engine.register_memory(ptr, size)
                 if ret_value != 0:

@@ -388,6 +388,72 @@ class TestGlobalTE(unittest.TestCase):
         self.assertEqual(backend.registered_buffers, [(0x1000, 64), (0x2000, 128), (0x3000, 256)])
         self.assertEqual(backend._unregistered_ptrs, set())
 
+    def test_range_inside_a_registered_range_is_not_registered_again(self):
+        # Two connectors may register the same memory by ranges that are not
+        # identical. The engine rejects an overlapping range, so one that a
+        # registered range already covers needs no registration of its own.
+        backend = self.global_te_cls()
+        backend.transfer_engine = MagicMock()
+        backend.transfer_engine.register_memory.return_value = 0
+
+        backend.register_buffer([0x1000, 0x2000], [0x1000, 0x1000])
+        backend.register_buffer([0x1800], [0x80])
+
+        self.assertEqual(
+            backend.transfer_engine.register_memory.call_args_list,
+            [unittest.mock.call(0x1000, 0x1000), unittest.mock.call(0x2000, 0x1000)],
+        )
+        self.assertEqual(backend.registered_buffers, [(0x1000, 0x1000), (0x2000, 0x1000)])
+
+    def test_range_covered_by_several_registered_ranges_is_not_registered_again(self):
+        backend = self.global_te_cls()
+        backend.transfer_engine = MagicMock()
+        backend.transfer_engine.register_memory.return_value = 0
+
+        backend.register_buffer([0x1000, 0x1100], [0x100, 0x100])
+        backend.register_buffer([0x1000], [0x200])
+
+        self.assertEqual(backend.transfer_engine.register_memory.call_count, 2)
+        self.assertEqual(backend.registered_buffers, [(0x1000, 0x100), (0x1100, 0x100)])
+
+    def test_range_with_a_gap_inside_is_left_to_the_engine(self):
+        # The registered ranges leave a gap, so the range is not covered.
+        backend = self.global_te_cls()
+        backend.transfer_engine = MagicMock()
+        backend.transfer_engine.register_memory.return_value = 0
+
+        backend.register_buffer([0x1000, 0x1200], [0x100, 0x100])
+        backend.register_buffer([0x1000], [0x300])
+
+        self.assertEqual(
+            backend.transfer_engine.register_memory.call_args_list[-1],
+            unittest.mock.call(0x1000, 0x300),
+        )
+
+    def test_range_partly_inside_a_registered_range_is_left_to_the_engine(self):
+        backend = self.global_te_cls()
+        backend.transfer_engine = MagicMock()
+        backend.transfer_engine.register_memory.return_value = 0
+
+        backend.register_buffer([0x1000], [0x100])
+        backend.register_buffer([0x1800], [0x100])
+
+        self.assertEqual(
+            backend.transfer_engine.register_memory.call_args_list[-1],
+            unittest.mock.call(0x1800, 0x100),
+        )
+
+    def test_ranges_next_to_each_other_are_registered_separately(self):
+        backend = self.global_te_cls()
+        backend.transfer_engine = MagicMock()
+        backend.transfer_engine.register_memory.return_value = 0
+
+        backend.register_buffer([0x1000], [0x100])
+        backend.register_buffer([0x1100], [0x100])
+
+        self.assertEqual(backend.transfer_engine.register_memory.call_count, 2)
+        self.assertEqual(backend.registered_buffers, [(0x1000, 0x100), (0x1100, 0x100)])
+
     def test_failed_registration_is_not_cached(self):
         backend = self.global_te_cls()
         backend.transfer_engine = MagicMock()
