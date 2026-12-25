@@ -6,9 +6,12 @@ request's KV comes from the first child that reports a hit, and that child
 handles the whole prompt. It only adds ``INFO`` lines. Each request leaves
 one line on the prefiller and one on the decoder: on the decoder it is
 written when the request takes its first step, on the prefiller when the
-request's sending is over. A worker adds a line whenever a step's
-``start_load_kv`` kept it for at least a millisecond, naming the child and
-the time it took.
+request finishes. A prefiller's worker hands a step's output back only once
+the push of that step is over, so on the prefiller the request finishing
+means its KV was pushed, and the last point of its line is the end of the
+computing and of the pushing together. A worker adds a line whenever a
+step's ``start_load_kv`` or ``wait_for_save`` kept it for at least a
+millisecond, naming the child and the time it took.
 
 The lines are the same as those of ``AscendMPPDMultiConnector``, so runs of
 the two connectors can be compared point by point.
@@ -74,19 +77,14 @@ class AscendTimedMultiConnector(AscendMultiConnector):
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         result = super().request_finished_all_groups(request, block_ids)
-        timeline = self._timelines.get(request.request_id)
+        # The decoder's line was logged at its first step. A prefiller's
+        # worker hands a step's output back only once the push of that step
+        # is over, so a request that finishes here was pushed as well.
+        timeline = self._timelines.pop(request.request_id, None)
         if timeline is not None:
             timeline.mark("finished", time.time())
-            # The decoder's line was logged at its first step. A prefiller's
-            # line waits for the end of its sending, which the engine reports
-            # after this call, unless nothing is left to send.
-            waits_for_sending = (
-                result[0] and timeline.side == RequestTimeline.PREFILLER and "sending finished" not in timeline.points
-            )
-            if not waits_for_sending:
-                del self._timelines[request.request_id]
-                if timeline.side == RequestTimeline.PREFILLER:
-                    self._log_timeline(request.request_id, timeline)
+            if timeline.side == RequestTimeline.PREFILLER:
+                self._log_timeline(request.request_id, timeline)
         return result
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> MultiKVConnectorMetadata:
@@ -110,13 +108,6 @@ class AscendTimedMultiConnector(AscendMultiConnector):
             timeline = self._timelines.get(req_id)
             if timeline is not None:
                 timeline.mark("kv ready", now)
-        for req_id in connector_output.finished_sending or ():
-            timeline = self._timelines.get(req_id)
-            if timeline is not None:
-                timeline.mark("sending finished", now)
-                if "finished" in timeline.points:
-                    del self._timelines[req_id]
-                    self._log_timeline(req_id, timeline)
 
     def _timeline(self, request: Request) -> RequestTimeline:
         """The request's timeline, started when the scheduler first sees the request here.
@@ -158,3 +149,13 @@ class AscendTimedMultiConnector(AscendMultiConnector):
             started = ended
         if kept:
             logger.info("AscendTimedMultiConnector: start_load_kv kept the worker for %s", ", ".join(kept))
+
+    def wait_for_save(self) -> None:
+        # A prefiller's worker hands a step's output back only once the push
+        # of that step is over, so this is how long the push kept the worker
+        # after the forward.
+        started = time.perf_counter()
+        super().wait_for_save()
+        kept = time.perf_counter() - started
+        if kept >= 0.001:
+            logger.info("AscendTimedMultiConnector: wait_for_save kept the worker for %d ms", round(kept * 1000))

@@ -2,6 +2,7 @@
 """Unit tests for AscendTimedMultiConnector, which logs the points of each request's path."""
 
 # Standard
+import itertools
 import time
 import unittest
 from typing import Any
@@ -17,6 +18,16 @@ from vllm_ascend.distributed.kv_transfer.ascend_timed_multi_connector import (
 # behavior it passes everything on to.
 _PARENT = AscendTimedMultiConnector.__mro__[1]
 _METASERVER = "http://10.0.0.1:9000/v1/metaserver"
+
+
+def _clock(step_seconds: float):
+    """A clock for the worker's timing: it moves forward by ``step_seconds`` each time it is read.
+
+    Tests patch ``time.perf_counter`` with it, so that a child looks slow or
+    fast by construction and the result does not depend on the machine.
+    """
+    ticks = itertools.count(0, step_seconds)
+    return lambda: next(ticks)
 
 
 class _Pool:
@@ -117,48 +128,29 @@ class TestTimelines(unittest.TestCase):
         ):
             harness.connector.update_connector_output(_output())
 
-    def test_prefiller_line_is_logged_when_the_sending_finishes(self):
+    def test_prefiller_line_is_logged_when_the_request_ends(self):
+        # A prefiller's worker hands a step's output back only once the push
+        # of that step is over, so a request that ends was pushed as well.
         harness = _Harness()
         request = _prefiller_request()
         with (
             patch.object(_PARENT, "get_num_new_matched_tokens", return_value=(0, False)),
             patch.object(_PARENT, "update_state_after_alloc"),
-            patch.object(_PARENT, "request_finished_all_groups", return_value=(True, None)) as fallback,
             self.assertNoLogs("vllm", level="INFO"),
         ):
             harness.lookup(request)
             harness.allocate(request, 0)
-            # The request finishing is not the end of its sending.
-            self.assertEqual(harness.connector.request_finished_all_groups(request, ([0, 1],)), (True, None))
-
-        fallback.assert_called_once_with(request, ([0, 1],))
-        with (
-            patch.object(_PARENT, "update_connector_output", create=True),
-            self.assertLogs("vllm", level="INFO") as logs,
-        ):
-            harness.connector.update_connector_output(_output(sending={"req-1"}))
-
-        lines = [line for line in logs.output if "timings of request req-1 on the prefiller" in line]
-        self.assertEqual(len(lines), 1)
-        self.assertRegex(lines[0], r"prefill finished \d+ ms after the allocation")
-        self.assertRegex(lines[0], r"sending finished \d+ ms after the prefill")
-        self.assertEqual(harness.connector._timelines, {})
-
-    def test_prefiller_line_is_logged_at_the_end_when_nothing_is_left_to_send(self):
-        harness = _Harness()
-        request = _prefiller_request()
 
         with (
-            patch.object(_PARENT, "get_num_new_matched_tokens", return_value=(0, False)),
             patch.object(_PARENT, "request_finished_all_groups", return_value=(False, None)),
             self.assertLogs("vllm", level="INFO") as logs,
         ):
-            harness.lookup(request)
             harness.connector.request_finished_all_groups(request, ([0, 1],))
 
         lines = [line for line in logs.output if "timings of request req-1 on the prefiller" in line]
         self.assertEqual(len(lines), 1)
-        self.assertIn("sending finished not reached", lines[0])
+        self.assertRegex(lines[0], r"compute and push finished \d+ ms after the allocation; in all \d+ ms")
+        self.assertNotIn("sending finished", lines[0])
         self.assertEqual(harness.connector._timelines, {})
 
     def test_decoder_timeline_is_dropped_when_the_request_ends(self):
@@ -177,20 +169,24 @@ class TestStartLoad(unittest.TestCase):
         # A child that loads synchronously keeps the worker until its read
         # is over, so the worker says how long each child took.
         harness = _Harness()
-        harness.pool.start_load_kv.side_effect = lambda *args, **kwargs: time.sleep(0.005)
 
-        with self.assertLogs("vllm", level="INFO") as logs:
+        with (
+            patch.object(time, "perf_counter", side_effect=_clock(0.01)),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
             harness.connector.start_load_kv(None)
 
         lines = [line for line in logs.output if "start_load_kv kept the worker for" in line]
         self.assertEqual(len(lines), 1)
-        self.assertRegex(lines[0], r"_Pool [1-9]\d* ms")
-        self.assertNotIn("_Push", lines[0])
+        self.assertIn("_Pool 10 ms", lines[0])
 
     def test_children_that_return_at_once_are_not_logged(self):
         harness = _Harness()
 
-        with self.assertNoLogs("vllm", level="INFO"):
+        with (
+            patch.object(time, "perf_counter", side_effect=_clock(0.0005)),
+            self.assertNoLogs("vllm", level="INFO"),
+        ):
             harness.connector.start_load_kv(None)
 
     def test_the_children_are_called_in_the_configured_order(self):
@@ -202,6 +198,34 @@ class TestStartLoad(unittest.TestCase):
         harness.connector.start_load_kv(None)
 
         self.assertEqual(order, [harness.push, harness.pool])
+
+
+class TestWaitForSave(unittest.TestCase):
+    def test_a_slow_wait_for_save_is_logged(self):
+        # A prefiller's worker hands a step's output back only once the push
+        # of that step is over, so this wait is the time the push took.
+        harness = _Harness()
+
+        with (
+            patch.object(time, "perf_counter", side_effect=_clock(0.04)),
+            patch.object(_PARENT, "wait_for_save"),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.wait_for_save()
+
+        lines = [line for line in logs.output if "wait_for_save kept the worker for" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"wait_for_save kept the worker for 40 ms")
+
+    def test_a_wait_for_save_that_returns_at_once_is_not_logged(self):
+        harness = _Harness()
+
+        with (
+            patch.object(time, "perf_counter", side_effect=_clock(0.0005)),
+            patch.object(_PARENT, "wait_for_save"),
+            self.assertNoLogs("vllm", level="INFO"),
+        ):
+            harness.connector.wait_for_save()
 
 
 if __name__ == "__main__":

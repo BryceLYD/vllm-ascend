@@ -179,10 +179,10 @@ To see where a request's time goes, configure `AscendTimedMultiConnector` in pla
 
 ```text
 AscendTimedMultiConnector: timings of request <id> on the decoder: seen at 1766477717.123; lookup 15 ms; allocated 1 ms after the lookup; kv ready 180 ms after the allocation; first step 62 ms after that; in all 258 ms
-AscendTimedMultiConnector: timings of request <id> on the prefiller: seen at 1766477717.190; lookup 12 ms; allocated 2 ms after the lookup; prefill finished 95 ms after the allocation; sending finished 40 ms after the prefill; in all 149 ms
+AscendTimedMultiConnector: timings of request <id> on the prefiller: seen at 1766477717.190; lookup 12 ms; allocated 2 ms after the lookup; compute and push finished 135 ms after the allocation; in all 149 ms
 ```
 
-Each time counts from the point before it, and `seen at` is a Unix time in seconds, so the lines of the two nodes can be put on one timeline once their clock offset is known. A worker adds `AscendTimedMultiConnector: start_load_kv kept the worker for AscendStoreConnector 210 ms` whenever a child's `start_load_kv` took at least a millisecond.
+Each time counts from the point before it, and `seen at` is a Unix time in seconds, so the lines of the two nodes can be put on one timeline once their clock offset is known. A prefiller's worker hands a step's output back only once the push of that step is over, so on the prefiller the request finishing means its KV was pushed; `compute and push finished` covers the two together. A worker adds `AscendTimedMultiConnector: start_load_kv kept the worker for AscendStoreConnector 210 ms` whenever a child's `start_load_kv` took at least a millisecond, and `AscendTimedMultiConnector: wait_for_save kept the worker for 40 ms` on a prefiller whenever waiting for the push took that long.
 
 ## Performance
 
