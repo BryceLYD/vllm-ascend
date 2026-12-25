@@ -183,14 +183,13 @@ class TestRequestTimeline(unittest.TestCase):
             "kv ready 210 ms after the allocation; first step 45 ms after that; in all 268 ms",
         )
 
-    def test_prefiller_line_names_the_points_not_reached(self):
+    def test_prefiller_line_names_the_point_not_reached(self):
         timeline = RequestTimeline(RequestTimeline.PREFILLER, 100.0)
         timeline.mark("lookup", 100.01)
 
         self.assertEqual(
             timeline.describe(),
-            "seen at 100.000; lookup 10 ms; allocated not reached; prefill finished not reached; "
-            "sending finished not reached",
+            "seen at 100.000; lookup 10 ms; allocated not reached; compute and push finished not reached",
         )
 
 

@@ -18,10 +18,13 @@ tells the prefiller how many tokens it already holds, and both sides index
 their blocks by the token's position in the prompt.
 
 Each request leaves one line with the time it reached each point of its
-path, on the prefiller and on the decoder: the lookup, the allocation, the
-prefill, the end of the sending, the arrival of the KV and the first step.
-A worker also says how long a step's ``start_load_kv`` kept it, which is
-how long the KV pool child read synchronously.
+path, on the prefiller and on the decoder: the lookup, the allocation,
+and on the decoder the arrival of the KV and the first step. A prefiller's
+worker hands a step's output back only once the push of that step is over,
+so the last point of a prefiller's line is the end of the computing and of
+the pushing together. A worker also says how long a step's
+``start_load_kv`` and ``wait_for_save`` kept it: the first is how long the
+KV pool child read synchronously, the second how long the push waited.
 """
 
 from __future__ import annotations
@@ -256,19 +259,14 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
     ) -> tuple[bool, dict[str, Any] | None]:
         self._plans.pop(request.request_id, None)
         result = super().request_finished_all_groups(request, block_ids)
-        timeline = self._timelines.get(request.request_id)
+        # The decoder's line was logged at its first step. A prefiller's
+        # worker hands a step's output back only once the push of that step
+        # is over, so a request that finishes here was pushed as well.
+        timeline = self._timelines.pop(request.request_id, None)
         if timeline is not None:
             timeline.mark("finished", time.time())
-            # The decoder's line was logged at its first step. A prefiller's
-            # line waits for the end of its sending, which the engine reports
-            # after this call, unless nothing is left to send.
-            waits_for_sending = (
-                result[0] and timeline.side == RequestTimeline.PREFILLER and "sending finished" not in timeline.points
-            )
-            if not waits_for_sending:
-                del self._timelines[request.request_id]
-                if timeline.side == RequestTimeline.PREFILLER:
-                    self._log_timeline(request.request_id, timeline)
+            if timeline.side == RequestTimeline.PREFILLER:
+                self._log_timeline(request.request_id, timeline)
         return result
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> MultiKVConnectorMetadata:
@@ -292,13 +290,6 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
             timeline = self._timelines.get(req_id)
             if timeline is not None:
                 timeline.mark("kv ready", now)
-        for req_id in connector_output.finished_sending or ():
-            timeline = self._timelines.get(req_id)
-            if timeline is not None:
-                timeline.mark("sending finished", now)
-                if "finished" in timeline.points:
-                    del self._timelines[req_id]
-                    self._log_timeline(req_id, timeline)
 
     def _timeline(self, request: Request) -> RequestTimeline:
         """The request's timeline, started when the scheduler first sees the request here.
@@ -341,6 +332,16 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
             started = ended
         if kept:
             logger.info("AscendMPPDMultiConnector: start_load_kv kept the worker for %s", ", ".join(kept))
+
+    def wait_for_save(self) -> None:
+        # A prefiller's worker hands a step's output back only once the push
+        # of that step is over, so this is how long the push kept the worker
+        # after the forward.
+        started = time.perf_counter()
+        super().wait_for_save()
+        kept = time.perf_counter() - started
+        if kept >= 0.001:
+            logger.info("AscendMPPDMultiConnector: wait_for_save kept the worker for %d ms", round(kept * 1000))
 
     def _child_name(self, connector: Any, index: int) -> str:
         if connector is getattr(self, "_transfer", None):

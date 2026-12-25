@@ -176,6 +176,11 @@ class RequestTimeline:
     A point keeps the first time it is reached at. The scheduler looks a
     request up again when its first allocation fails, and the first lookup
     is the one the request waited for.
+
+    On the prefiller, the worker hands a step's output back only once the
+    push of that step is over (``wait_for_save``), so the scheduler sees a
+    request finish after its KV was pushed. The last point of a prefiller's
+    line is therefore the end of the computing and of the pushing together.
     """
 
     DECODER = "decoder"
@@ -193,8 +198,7 @@ class RequestTimeline:
         PREFILLER: (
             ("seen", "lookup", "lookup", ""),
             ("lookup", "allocated", "allocated", " after the lookup"),
-            ("allocated", "finished", "prefill finished", " after the allocation"),
-            ("finished", "sending finished", "sending finished", " after the prefill"),
+            ("allocated", "finished", "compute and push finished", " after the allocation"),
         ),
     }
 
