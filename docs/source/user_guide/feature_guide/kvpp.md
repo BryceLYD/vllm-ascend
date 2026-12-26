@@ -173,6 +173,79 @@ Use `MultiConnector` to combine `MooncakeConnectorV2` with `AscendStoreConnector
 }
 ```
 
+#### Splitting one request between the pool and the push
+
+The combination above pools on the prefill node only. `AscendMPPDMultiConnector` also combines the two children on the decode node: a request takes from the KV pool the prefix it finds there, and the prefiller pushes only the rest of the prompt. Use it in place of `MultiConnector` in the decode node's `--kv-transfer-config`. The prefill node keeps the two children of the configuration above, with `use_layerwise: true` on its Mooncake child, so that it pushes instead of waiting to be pulled:
+
+```json
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_producer",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_producer",
+        "kv_port": 37000,
+        "kv_connector_extra_config": {"use_layerwise": true}
+      },
+      {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": "kv_producer",
+        "kv_connector_extra_config": {
+          "backend": "memcache",
+          "lookup_rpc_port": "0",
+          "use_layerwise": false
+        }
+      }
+    ]
+  }
+}
+```
+
+On the decode node, the pool child has to load whole blocks synchronously, so `use_layerwise` and `load_async` stay off on it. Lookup is off by default for a consumer, so it needs `enable_lookup: true`.
+
+```json
+{
+  "kv_connector": "AscendMPPDMultiConnector",
+  "kv_role": "kv_consumer",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_port": 37000,
+        "kv_connector_extra_config": {"use_layerwise": true}
+      },
+      {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {
+          "backend": "memcache",
+          "lookup_rpc_port": "0",
+          "enable_lookup": true
+        }
+      }
+    ]
+  }
+}
+```
+
+Start the proxy with `examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py`. It sends each request to the decode node first, so the pool part is loaded while the prefiller is still computing. The connector there asks the pool, reports the pool part and the rest of the prompt as provided from outside, and publishes the decode node's blocks for the rest through the proxy's metaserver. The prefiller writes those tokens into the published blocks layer by layer, starting at the block boundary where the pushed part begins. When the pool holds the whole prompt but its last token, the pushed part is the one block that holds that token, and the pool writes the tokens it holds in that block as well. A request whose numbers the connector cannot split (a pool hit that ends off the block boundary, for example) falls back to `MultiConnector` behavior, and so do all requests when the configuration is not one full-attention KV cache group.
+
+The push child and the pool both register the KV cache memory with the same transfer engine, by ranges that need not be identical, and the engine rejects a range that overlaps a registered one (`ERR_ADDRESS_OVERLAPPED`, reported as `ret_value=-7`). The shared registration call in `mooncake_transfer_engine.py` therefore leaves out a range that the registered ranges already cover, whichever of the two registers second. This holds for every connector that registers memory through that call, so the prefill node keeps `MultiConnector`.
+
+Where a request's time goes: the connector writes one `INFO` line for each request on each node. On the decode node it is written when the request takes its first step, on the prefill node when the request's sending is over:
+
+```text
+AscendMPPDMultiConnector: timings of request <id> on the decoder: seen at 1766477717.123; lookup 15 ms; allocated 1 ms after the lookup; kv ready 180 ms after the allocation; first step 62 ms after that; in all 258 ms
+AscendMPPDMultiConnector: timings of request <id> on the prefiller: seen at 1766477717.190; lookup 12 ms; allocated 2 ms after the lookup; compute and push finished 135 ms after the allocation; in all 149 ms
+```
+
+Each time counts from the point before it, and `seen at` is a Unix time in seconds, so the lines of the two nodes can be put on one timeline once their clock offset is known. `kv ready` is when the push reported the request done. A prefiller's worker hands a step's output back only once the push of that step is over, so on the prefiller the request finishing means its KV was pushed; `compute and push finished` covers the two together. The pool child loads synchronously while the prefiller computes, and the worker runs nothing else during that read; a worker therefore adds `AscendMPPDMultiConnector: start_load_kv kept the worker for the KV pool child 210 ms` whenever a child's `start_load_kv` took at least a millisecond, and `AscendMPPDMultiConnector: wait_for_save kept the worker for 40 ms` on a prefiller whenever waiting for the push took that long.
+
+Limits: the split needs one full-attention KV cache group, and it inherits the limits of the layerwise push path, which is experimental; see the disaggregated-prefill design document. The push accepts the default NHD layout only when each TP rank holds exactly one KV head, which for a model with 8 KV heads means TP=8. With more KV heads per rank, both nodes need the HND layout, which the Ascend attention backend selects from the environment variable `VLLM_KV_CACHE_LAYOUT=HND`. A block's bytes depend on the layout, so keep it the same on both nodes and in the pool.
+
 ## Performance
 
 The following measurements of GLM-5.2 on 950DT Products show the impact on cache capacity, time to first token (TTFT), and prefill throughput. The single-node and dual-node deployments use different quantized weights; compare KVPP on and off within each deployment.
