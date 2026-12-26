@@ -159,3 +159,13 @@ class AscendTimedMultiConnector(AscendMultiConnector):
         kept = time.perf_counter() - started
         if kept >= 0.001:
             logger.info("AscendTimedMultiConnector: wait_for_save kept the worker for %d ms", round(kept * 1000))
+
+    def handle_preemptions(self, kv_connector_metadata: Any) -> None:
+        # Every step starts here, and the KV pool child waits in it until its
+        # previous save batch is over. This is therefore how long the step
+        # waited for the KV pool.
+        started = time.perf_counter()
+        super().handle_preemptions(kv_connector_metadata)
+        kept = time.perf_counter() - started
+        if kept >= 0.001:
+            logger.info("AscendTimedMultiConnector: handle_preemptions kept the worker for %d ms", round(kept * 1000))

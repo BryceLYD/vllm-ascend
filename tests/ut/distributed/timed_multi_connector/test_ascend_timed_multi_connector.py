@@ -228,5 +228,33 @@ class TestWaitForSave(unittest.TestCase):
             harness.connector.wait_for_save()
 
 
+class TestHandlePreemptions(unittest.TestCase):
+    def test_a_slow_handle_preemptions_is_logged(self):
+        # Every step begins with this call, and the KV pool child waits in it
+        # for its previous save, so a slow call is a step that waited for a save.
+        harness = _Harness()
+
+        with (
+            patch.object(time, "perf_counter", side_effect=_clock(0.04)),
+            patch.object(_PARENT, "handle_preemptions", create=True),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.handle_preemptions("metadata")
+
+        lines = [line for line in logs.output if "handle_preemptions kept the worker for" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"handle_preemptions kept the worker for 40 ms")
+
+    def test_a_handle_preemptions_that_returns_at_once_is_not_logged(self):
+        harness = _Harness()
+
+        with (
+            patch.object(time, "perf_counter", side_effect=_clock(0.0005)),
+            patch.object(_PARENT, "handle_preemptions", create=True),
+            self.assertNoLogs("vllm", level="INFO"),
+        ):
+            harness.connector.handle_preemptions("metadata")
+
+
 if __name__ == "__main__":
     unittest.main()
