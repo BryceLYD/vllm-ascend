@@ -5,6 +5,7 @@
 import itertools
 import time
 import unittest
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -254,6 +255,36 @@ class TestHandlePreemptions(unittest.TestCase):
             self.assertNoLogs("vllm", level="INFO"),
         ):
             harness.connector.handle_preemptions("metadata")
+
+
+class TestPushProgress(unittest.TestCase):
+    def test_push_progress_at_the_end_of_the_forward_is_logged(self):
+        # The push child's worker keeps, for each request, the layers computed
+        # and the layers sent. The line says whether the push overlapped the forward.
+        harness = _Harness()
+        state = SimpleNamespace(
+            available_layers={f"layer.{index}": (615, None) for index in range(4)},
+            destinations={
+                (0, 0, 0): SimpleNamespace(sent_tokens={"layer.0": 615}, pending_layers=set(), metadata_future=None)
+            },
+        )
+        harness.push.connector_worker = SimpleNamespace(
+            _reqs_send_state={"req-1": state}, _prefilling_request_ids=("req-1",)
+        )
+
+        with (
+            patch.object(_PARENT, "wait_for_save"),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.wait_for_save()
+
+        lines = [line for line in logs.output if "push progress" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(
+            lines[0],
+            r"request req-1 has 4 layers computed, 1 sent, up to 0 being sent, at least 3 not sent yet; "
+            r"the decoder's block addresses are known",
+        )
 
 
 if __name__ == "__main__":
