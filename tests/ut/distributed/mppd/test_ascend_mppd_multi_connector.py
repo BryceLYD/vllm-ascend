@@ -17,9 +17,9 @@ from vllm_ascend.distributed.kv_transfer.ascend_mppd_multi_connector import (
     AscendMPPDMultiConnector,
     _children_by_name,
     _first_child,
-    _push_child,
+    _transfer_child,
 )
-from vllm_ascend.distributed.kv_transfer.mppd_merge import KVSourcePlan
+from vllm_ascend.distributed.kv_transfer.mppd_merge import KVSourcePlan, TailBlocksView
 
 BLOCK_SIZE = 128
 # The class this connector inherits from, which provides the MultiConnector
@@ -73,7 +73,7 @@ def _request(prompt_tokens: int, **transfer_params: Any) -> MagicMock:
 class _Harness:
     """A connector with a KV pool child, a push child and one unrelated child."""
 
-    def __init__(self, pool_tokens: int, *, pool_loads_async: bool = False) -> None:
+    def __init__(self, pool_tokens: int, *, pool_loads_async: bool = False, pull: bool = False) -> None:
         self.connector = AscendMPPDMultiConnector.__new__(AscendMPPDMultiConnector)
         self.pool = MagicMock()
         self.pool.get_num_new_matched_tokens.return_value = (pool_tokens, pool_loads_async)
@@ -83,6 +83,7 @@ class _Harness:
         self.connector._connectors = [self.pool, self.other, self.transfer]
         self.connector._pool = self.pool
         self.connector._transfer = self.transfer
+        self.connector._transfer_is_pull = pull
         self.connector._plans = {}
         self.connector._timelines = {}
         self.connector._block_size = BLOCK_SIZE
@@ -360,6 +361,79 @@ class TestAllocate(unittest.TestCase):
             harness.allocate(request, _Blocks(615, prefix_cached_tokens=0), 10)
 
         harness.pool.update_state_after_alloc.assert_not_called()
+
+
+class TestPullTransfer(unittest.TestCase):
+    """The same split, with a pull child instead of the push child."""
+
+    def _harness(self, pool_tokens: int = 256) -> _Harness:
+        return _Harness(pool_tokens, pull=True)
+
+    def _request(self, prompt_tokens: int = 615) -> MagicMock:
+        blocks = -(-prompt_tokens // BLOCK_SIZE)
+        return _request(
+            prompt_tokens,
+            remote_block_ids=(tuple(range(blocks)),),
+            remote_engine_id="pe",
+            remote_host="10.0.0.2",
+            remote_port=20001,
+            remote_request_id="req-1",
+        )
+
+    def test_pool_prefix_is_taken_and_the_rest_is_pulled(self):
+        harness = self._harness()
+        request = self._request()
+
+        self.assertEqual(harness.lookup(request), (615, True))
+
+        harness.pool.get_num_new_matched_tokens.assert_called_once_with(request, 0)
+        # The pull child is told that the decoder already holds the pool
+        # part up to the block boundary: it pulls from that token on.
+        harness.transfer.get_num_new_matched_tokens.assert_called_once_with(request, 256)
+        self.assertEqual(
+            harness.connector._plans,
+            {"req-1": KVSourcePlan(0, 256, 359, 615)},
+        )
+
+    def test_the_split_line_says_pulled(self):
+        harness = self._harness()
+
+        with self.assertLogs("vllm", level="INFO") as logs:
+            harness.lookup(self._request())
+
+        lines = [line for line in logs.output if "AscendMPPDMultiConnector: request" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("256 tokens from the KV pool and 359 from the pull", lines[0])
+
+    def test_a_request_without_the_pull_params_is_not_merged(self):
+        # A request with a metaserver endpoint but none of the prefiller's
+        # block parameters is not a request of the pull path.
+        harness = self._harness()
+        request = _request(615)
+
+        with (
+            patch.object(_PARENT, "get_num_new_matched_tokens", return_value=(0, False)),
+            self.assertNoLogs("vllm", level="INFO"),
+        ):
+            harness.lookup(request)
+
+        harness.transfer.get_num_new_matched_tokens.assert_not_called()
+        self.assertEqual(harness.connector._plans, {})
+
+    def test_the_pull_child_gets_the_blocks_behind_the_pool_part(self):
+        harness = self._harness()
+        request = self._request()
+        blocks = _Blocks(615, 0)
+
+        harness.lookup(request)
+        harness.allocate(request, blocks, 615)
+
+        self.assertIs(harness.child_blocks(harness.pool), blocks)
+        view = harness.child_blocks(harness.transfer)
+        self.assertIsInstance(view, TailBlocksView)
+        # The pull child sees the blocks behind the pool part only.
+        self.assertEqual(view.get_unhashed_block_ids_all_groups(), [[2, 3, 4]])
+        self.assertEqual(view.get_block_ids(), (list(range(5)),))
 
 
 class TestLoadedGroups(unittest.TestCase):
@@ -677,7 +751,7 @@ class TestCanMerge(unittest.TestCase):
         connector._connectors = [MagicMock(), MagicMock()]
         children = _children_by_name(vllm_config, connector._connectors)
         connector._pool = _first_child(children, POOL_CONNECTOR_NAMES)
-        connector._transfer = _push_child(children, vllm_config)
+        connector._transfer, connector._transfer_is_pull = _transfer_child(children, vllm_config)
         return connector
 
     def test_pool_and_push_children_can_merge(self):
@@ -692,19 +766,33 @@ class TestCanMerge(unittest.TestCase):
 
         self.assertTrue(connector._can_merge(vllm_config, kv_cache_config))
 
-    def test_v2_without_layerwise_cannot_merge(self):
-        # V2 keeps the pull-based behavior without use_layerwise, and the
-        # parent's first-hit-wins rule would recompute the pool part.
+    def test_v2_without_layerwise_selects_the_pull(self):
+        # V2 keeps the pull-based behavior without use_layerwise, so the
+        # merge runs with the pull child.
         vllm_config, kv_cache_config = self._config(transfer_name="MooncakeConnectorV2", transfer_use_layerwise=False)
         connector = self._assemble(vllm_config)
 
-        self.assertFalse(connector._can_merge(vllm_config, kv_cache_config))
+        self.assertTrue(connector._can_merge(vllm_config, kv_cache_config))
+        self.assertTrue(connector._transfer_is_pull)
 
-    def test_an_explicit_pull_child_cannot_merge(self):
-        vllm_config, kv_cache_config = self._config(transfer_name="MooncakePullConnector")
+    def test_v1_selects_the_pull(self):
+        vllm_config, kv_cache_config = self._config(transfer_name="MooncakeConnectorV1", transfer_use_layerwise=False)
         connector = self._assemble(vllm_config)
 
-        self.assertFalse(connector._can_merge(vllm_config, kv_cache_config))
+        self.assertTrue(connector._can_merge(vllm_config, kv_cache_config))
+        self.assertTrue(connector._transfer_is_pull)
+
+    def test_an_explicit_push_child_beats_a_configured_pull(self):
+        vllm_config, _ = self._config(transfer_name="MooncakeConnectorV1", transfer_use_layerwise=False)
+        vllm_config.kv_transfer_config.kv_connector_extra_config["connectors"].append(
+            {"kv_connector": "MooncakePushConnector"}
+        )
+        children = {"MooncakeConnectorV1": "v1", "MooncakePushConnector": "push"}
+
+        transfer, is_pull = _transfer_child(children, vllm_config)
+
+        self.assertEqual(transfer, "push")
+        self.assertFalse(is_pull)
 
     def test_a_missing_pool_cannot_merge(self):
         vllm_config, kv_cache_config = self._config(with_pool=False)

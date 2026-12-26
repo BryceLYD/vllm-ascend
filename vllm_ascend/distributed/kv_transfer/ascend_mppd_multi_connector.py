@@ -1,21 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Combine the KV pool and the layerwise push for one decode request.
+"""Combine the KV pool and the PD transfer for one decode request.
 
 Configure this connector like ``MultiConnector``, with an
-``AscendStoreConnector`` child and a push child: ``MooncakePushConnector``,
-or ``MooncakeConnectorV2`` with ``use_layerwise``. On the prefiller it
-behaves exactly like ``MultiConnector``. On the decoder, a request takes
-from the KV pool the prefix it finds there, and the prefiller pushes only
-the rest of the prompt, layer by layer, into the remaining blocks.
+``AscendStoreConnector`` child and a transfer child: a push child
+(``MooncakePushConnector``, or ``MooncakeConnectorV2`` with ``use_layerwise``)
+or a pull child (``MooncakeConnectorV1``, or ``MooncakeConnectorV2`` without
+``use_layerwise``). On the prefiller it behaves exactly like
+``MultiConnector``. On the decoder, a request takes from the KV pool the
+prefix it finds there and moves only the rest of the prompt from the
+prefiller.
 
 The layerwise proxy sends the request to the decoder first, so the pool
-part is loaded while the prefiller is still computing. The decoder then
+part is looked up while the prefiller is still computing. The decoder then
 reports the pool part and the rest of the prompt as provided from outside,
 and publishes its blocks for the rest through the proxy's metaserver; the
 prefiller writes those tokens into the published blocks once it computes
-them. The push starts at the token the pool part ends at: the decoder
-tells the prefiller how many tokens it already holds, and both sides index
-their blocks by the token's position in the prompt.
+them, layer by layer. With a pull child the prefiller instead finishes the
+request and the decoder pulls the rest from the prefiller's published
+blocks; the pull still only carries the tokens the pool does not cover.
+The transfer starts at the token the pool part ends at: the decoder tells
+the prefiller how many tokens it already holds, and both sides index their
+blocks by the token's position in the prompt.
 
 Each request leaves one line with the time it reached each point of its
 path, on the prefiller and on the decoder: the lookup, the allocation,
@@ -24,7 +29,7 @@ worker hands a step's output back only once the push of that step is over,
 so the last point of a prefiller's line is the end of the computing and of
 the pushing together. A worker also says how long a step's
 ``start_load_kv`` and ``wait_for_save`` kept it: the first is how long the
-KV pool child read synchronously, the second how long the push waited.
+KV pool child read synchronously, the second how long the transfer waited.
 """
 
 from __future__ import annotations
@@ -43,6 +48,7 @@ from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import (
 from vllm_ascend.distributed.kv_transfer.mppd_merge import (
     KVSourcePlan,
     RequestTimeline,
+    TailBlocksView,
     plan_kv_sources,
 )
 
@@ -61,34 +67,38 @@ if TYPE_CHECKING:
 
 POOL_CONNECTOR_NAMES = ("AscendStoreConnector", "MooncakeConnectorStoreV1")
 PUSH_CONNECTOR_NAME = "MooncakePushConnector"
-# MooncakeConnectorV2 selects pull or push from its extra config; only the
-# push selection fits here. The pull selection leaves the request to the
-# parent, whose first-hit-wins rule would recompute the pool part.
+PULL_CONNECTOR_NAME = "MooncakeConnectorV1"
+# MooncakeConnectorV2 selects pull or push from its extra config. The push
+# selection is the layerwise push; the pull selection pulls the blocks the
+# KV pool does not cover.
 PUSH_SELECTOR_NAME = "MooncakeConnectorV2"
+PULL_SELECTOR_NAME = "MooncakeConnectorV2"
 
 
 class AscendMPPDMultiConnector(AscendMultiConnector):
-    """A MultiConnector whose decode requests use both the KV pool and the layerwise push.
+    """A MultiConnector whose decode requests use both the KV pool and the PD transfer.
 
     vLLM's MultiConnector gives a request to the first child that reports a
-    hit, and that child handles the whole prompt. With the KV pool first, a
-    request whose prefix is in the pool never asks the prefiller for the
-    rest and recomputes it. With the push child first, the pool is ignored
-    and the prefiller sends the whole prompt.
+    hit. With the KV pool first, a request whose prefix is in the pool never
+    asks the prefiller for the rest and recomputes it. With the transfer
+    child first, the pool is ignored and the prefiller moves the whole
+    prompt.
 
-    This connector asks the KV pool first. It then reports the pool part
-    and the rest of the prompt as provided from outside, so vLLM allocates
+    This connector asks the KV pool first. It then reports the pool part and
+    the rest of the prompt as provided from outside, so vLLM allocates
     blocks for the whole prompt and keeps the request waiting. The pool
-    child loads its part right away, while the prefiller is still
-    computing. The push child is told that the decoder already holds the
-    pool part, and publishes the decoder's blocks for the rest; the
-    prefiller writes into them layer by layer, and the request runs once
-    the push reports that it is done.
+    child loads its part right away. The transfer child is told that the
+    decoder already holds the pool part, so it moves only the rest: the
+    push child publishes the decoder's blocks for the rest and the
+    prefiller writes into them layer by layer; the pull child pulls the
+    rest from the prefiller's published blocks. The request runs once the
+    transfer reports that it is done.
     """
 
-    # The push child records the request's whole block list, and the pool
-    # part is read into the first blocks of that list, so the engine has to
-    # hand update_state_after_alloc the full set.
+    # The transfer child records the request's whole block list (the pull
+    # child's worker pairs the blocks by position), and the pool part is
+    # read into the first blocks of that list, so the engine has to hand
+    # update_state_after_alloc the full set.
     requires_full_blocks_on_update_after_alloc = True
 
     def __init__(
@@ -100,13 +110,13 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         super().__init__(vllm_config, role, kv_cache_config)
         children = _children_by_name(vllm_config, self._connectors)
         self._pool = _first_child(children, POOL_CONNECTOR_NAMES)
-        self._transfer = _push_child(children, vllm_config)
+        self._transfer, self._transfer_is_pull = _transfer_child(children, vllm_config)
         # request id -> how its prompt is split, from the lookup to the allocation.
         self._plans: dict[str, KVSourcePlan] = {}
         # request id -> when this engine reached each point of its path.
         self._timelines: dict[str, RequestTimeline] = {}
         self._block_size = vllm_config.cache_config.block_size
-        # The KV cache groups whose blocks the pool and the push fill.
+        # The KV cache groups whose blocks the pool and the transfer fill.
         self._transfer_group_ids: tuple[int, ...] = tuple(kv_cache_config.transfer_group_ids)
         self._merges = self._can_merge(vllm_config, kv_cache_config)
 
@@ -114,8 +124,9 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         """Whether both children can serve one request at the same time."""
         if self._pool is None or self._transfer is None:
             logger.info(
-                "AscendMPPDMultiConnector needs an AscendStoreConnector child and a push child "
-                "(MooncakePushConnector, or MooncakeConnectorV2 with use_layerwise). "
+                "AscendMPPDMultiConnector needs an AscendStoreConnector child and a transfer child "
+                "(a push child: MooncakePushConnector or MooncakeConnectorV2 with use_layerwise; a pull "
+                "child: MooncakeConnectorV1 or MooncakeConnectorV2 without use_layerwise). "
                 "It behaves as MultiConnector."
             )
             return False
@@ -140,7 +151,7 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         if kv_role == "kv_consumer" and not extra_config.get("enable_lookup", False):
             logger.warning(
                 "The decoder does not look up the KV pool. Set enable_lookup to true "
-                "on the AscendStoreConnector child, or every request pushes its whole "
+                "on the AscendStoreConnector child, or every request moves its whole "
                 "prompt from the prefiller."
             )
         return True
@@ -148,19 +159,20 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
     def _merges_request(self, request: Request) -> bool:
         """Whether the request's prompt is split between both children.
 
-        Only requests of the layerwise push path qualify: the proxy sends
-        them to the decoder first, so their ``kv_transfer_params`` carry a
-        metaserver endpoint besides ``do_remote_prefill``. The prefiller's
-        requests carry ``do_remote_decode`` and take the parent's path.
+        Only requests of the transfer path qualify. A request of the
+        layerwise push path carries ``kv_transfer_params`` with a metaserver
+        endpoint besides ``do_remote_prefill``; a request of the pull path
+        carries the prefiller's block parameters instead. The prefiller's
+        own requests carry ``do_remote_decode`` and take the parent's path.
         """
         params = request.kv_transfer_params
-        return (
-            self._merges
-            and bool(params)
-            and bool(params.get("do_remote_prefill"))
-            and bool(params.get("metaserver"))
-            and bool(request.prompt_token_ids)
-        )
+        if not (self._merges and params and bool(request.prompt_token_ids)):
+            return False
+        if not params.get("do_remote_prefill"):
+            return False
+        if self._transfer_is_pull:
+            return bool(params.get("remote_block_ids"))
+        return bool(params.get("metaserver"))
 
     ############################################################
     # Scheduler side methods
@@ -181,28 +193,29 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         if plan is None:
             return super().get_num_new_matched_tokens(request, num_computed_tokens)
         self._plans[request.request_id] = plan
-        # The push path itself logs nothing unless it fails, so say here how
-        # the prompt was split.
+        # The transfer path itself logs nothing unless it fails, so say here
+        # how the prompt was split.
         logger.info(
-            "AscendMPPDMultiConnector: request %s takes %d tokens from the KV pool and %d from the push, "
+            "AscendMPPDMultiConnector: request %s takes %d tokens from the KV pool and %d from the %s, "
             "which starts at token %d",
             request.request_id,
             plan.pool_tokens,
             plan.transfer_tokens,
+            "pull" if self._transfer_is_pull else "push",
             plan.transfer_start,
         )
 
         assert self._transfer is not None
-        # The push child notes how many tokens the decoder already holds, and
-        # the prefiller writes from that token on, in whole blocks. It is told
-        # where the pushed part starts, not where the pool part ends: the
-        # pushed part starts on a block boundary, so this number and the
-        # tokens the push is asked for add up to the length of the prompt.
-        # The prefiller announces that it is done once it has written that
-        # many tokens, which it can only do when the two add up to the
-        # prompt's length: a pool part that ends inside a block would ask for
-        # more tokens than the prefiller computes. The tokens of that block
-        # are then written by the pool and by the push alike.
+        # The transfer child notes how many tokens the decoder already holds,
+        # and the prefiller moves the tokens from that position on, in whole
+        # blocks. It is told where the moved part starts, not where the pool
+        # part ends: the moved part starts on a block boundary, so this
+        # number and the tokens the transfer moves add up to the length of
+        # the prompt. The prefiller announces that it is done once it has
+        # moved that many tokens, which it can only do when the two add up
+        # to the prompt's length: a pool part that ends inside a block would
+        # ask for more tokens than the prefiller computes. The tokens of
+        # that block are then covered by the pool and by the transfer alike.
         self._transfer.get_num_new_matched_tokens(request, plan.transfer_start)
         return plan.external_tokens, plan.loads_async
 
@@ -232,9 +245,18 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         # The push child takes the same blocks, unfiltered: it records the
         # request's whole block list and indexes it by token position, so
         # the blocks behind the pool part are the ones the prefiller writes.
+        # The pull child is given the blocks behind the pool part only: its
+        # scheduler takes the unhashed blocks of what it is given, and its
+        # worker pairs them with the prefiller's blocks from the token the
+        # pool part ends at. When the pool part ends inside a block, the
+        # pull takes that whole block, which the view leaves in.
+        if self._transfer_is_pull:
+            transfer_blocks = TailBlocksView(blocks, plan.transfer_start // self._block_size)
+        else:
+            transfer_blocks = blocks
         self._transfer.update_state_after_alloc(
             request,
-            blocks,
+            transfer_blocks,
             plan.transfer_tokens,
         )
 
@@ -244,9 +266,10 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         vLLM asks this while it allocates the blocks of a request that waits
         for KV, and leaves the blocks of these groups unzeroed. The parent
         asks the child that claimed the request in its
-        get_num_new_matched_tokens, which a merged request bypasses. The pool
-        and the push fill every group of a merged request, as a plain transfer
-        does, so every group that takes part in transfers is returned.
+        get_num_new_matched_tokens, which a merged request bypasses. The
+        pool and the transfer fill every group of a merged request, as a
+        plain transfer does, so every group that takes part in transfers is
+        returned.
         """
         if request.request_id not in self._plans:
             return super().get_loaded_kv_cache_group_ids(request)
@@ -294,8 +317,9 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
     def _timeline(self, request: Request) -> RequestTimeline:
         """The request's timeline, started when the scheduler first sees the request here.
 
-        A request the layerwise proxy sends carries ``do_remote_prefill`` and
-        is a decoder's; every other request is a prefiller's.
+        A request the proxy sends to the decoder first carries
+        ``do_remote_prefill`` and is a decoder's; every other request is a
+        prefiller's.
         """
         timeline = self._timelines.get(request.request_id)
         if timeline is None:
@@ -318,10 +342,10 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
     ############################################################
 
     def start_load_kv(self, forward_context, **kwargs: Any) -> None:
-        # The push child hands its work to threads of its own, so starting
-        # it first lets the pool load move data at the same time. A pool
-        # child that loads synchronously returns once its read is over, so
-        # the time each child takes says how long the worker was kept.
+        # The transfer child hands its work to threads of its own, so
+        # starting it first lets the pool load move data at the same time. A
+        # pool child that loads synchronously returns once its read is over,
+        # so the time each child takes says how long the worker was kept.
         started = time.perf_counter()
         kept: list[str] = []
         for index, connector in enumerate(self._connectors_in_load_order()):
@@ -347,15 +371,19 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
     def _log_push_progress(self) -> None:
         """Say how far the push of each prefilling request has got when a forward ends.
 
-        The push child sends a layer once it is computed, but it sends nothing
-        before it has the decoder's block addresses, and it holds the layers
-        computed afterwards until the sends in flight are over. A push that is
-        still long for a small prompt is therefore one that did not overlap
-        the forward, and these counts show whether that happened.
+        The push child sends a layer once it is computed, but it sends
+        nothing before it has the decoder's block addresses, and it holds
+        the layers computed afterwards until the sends in flight are over. A
+        push that is still long for a small prompt is therefore one that did
+        not overlap the forward, and these counts show whether that
+        happened. The pull child has no such state; nothing is logged.
         """
         try:
             worker = self._transfer.connector_worker
-            states, prefilling = worker._reqs_send_state, worker._prefilling_request_ids
+            states = getattr(worker, "_reqs_send_state", None)
+            prefilling = getattr(worker, "_prefilling_request_ids", None)
+            if not states or not prefilling:
+                return
             for request_id in prefilling:
                 state = states[request_id]
                 destinations = list(state.destinations.values())
@@ -395,7 +423,7 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
 
     def _child_name(self, connector: Any, index: int) -> str:
         if connector is getattr(self, "_transfer", None):
-            return "the push child"
+            return "the transfer child" if self._transfer_is_pull else "the push child"
         if connector is getattr(self, "_pool", None):
             return "the KV pool child"
         return f"child {index}"
@@ -431,28 +459,37 @@ def _first_child(children: dict[str, Any], names: tuple[str, ...]) -> Any:
     return None
 
 
-def _push_child(children: dict[str, Any], vllm_config: VllmConfig) -> Any:
-    """The child that pushes the prompt's missing part, or None.
+def _transfer_child(children: dict[str, Any], vllm_config: VllmConfig) -> tuple[Any, bool]:
+    """The child that moves the decoder's missing KV, and whether it pulls.
 
-    ``MooncakeConnectorV2`` selects its mode from ``use_layerwise`` in its
-    extra config, and the parent resolves the entry to the matching class
-    before creating the child, so the configured name alone is not enough.
+    A push child takes priority: ``MooncakePushConnector``, or
+    ``MooncakeConnectorV2`` with ``use_layerwise``. Otherwise a pull child:
+    ``MooncakeConnectorV1``, or ``MooncakeConnectorV2`` without
+    ``use_layerwise``. ``MooncakeConnectorV2`` resolves its entry to the
+    matching class from the extra config, so the configured name alone is
+    not enough.
     """
     if PUSH_CONNECTOR_NAME in children:
-        return children[PUSH_CONNECTOR_NAME]
+        return children[PUSH_CONNECTOR_NAME], False
     for entry in _configured_connectors(vllm_config):
-        if entry.get("kv_connector") == PUSH_SELECTOR_NAME and entry.get("kv_connector_extra_config", {}).get(
-            "use_layerwise", False
-        ):
-            return children[PUSH_SELECTOR_NAME]
-    return None
+        name = entry.get("kv_connector")
+        if name not in children:
+            continue
+        extra = entry.get("kv_connector_extra_config", {})
+        if name == PUSH_SELECTOR_NAME and extra.get("use_layerwise", False):
+            return children[name], False
+        if name == PULL_CONNECTOR_NAME:
+            return children[name], True
+        if name == PULL_SELECTOR_NAME and not extra.get("use_layerwise", False):
+            return children[name], True
+    return None, False
 
 
 def _is_full_attention(kv_cache_spec: Any) -> bool:
     """Whether a KV cache group's spec is plain full attention for every layer.
 
     Compressed attention is left out: the KV pool counts its hits in units
-    that differ from the block size the push child works with.
+    that differ from the block size the transfer connector works with.
     """
     if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
         specs = list(kv_cache_spec.kv_cache_specs.values())
