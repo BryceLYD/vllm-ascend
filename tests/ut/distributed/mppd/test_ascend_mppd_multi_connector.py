@@ -5,6 +5,7 @@
 import itertools
 import time
 import unittest
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -514,6 +515,36 @@ class TestStartLoad(unittest.TestCase):
             self.assertNoLogs("vllm", level="INFO"),
         ):
             harness.connector.handle_preemptions("metadata")
+
+    def test_push_progress_at_the_end_of_the_forward_is_logged(self):
+        # The push child's worker keeps, for each request, the layers computed
+        # and the layers sent. The line says whether the push overlapped the forward.
+        harness = _Harness(pool_tokens=256)
+        state = SimpleNamespace(
+            available_layers={f"layer.{index}": (615, None) for index in range(4)},
+            destinations={
+                (0, 0, 0): SimpleNamespace(
+                    sent_tokens={"layer.0": 615, "layer.1": 615}, pending_layers={"layer.2"}, metadata_future=None
+                )
+            },
+        )
+        harness.transfer.connector_worker = SimpleNamespace(
+            _reqs_send_state={"req-1": state}, _prefilling_request_ids=("req-1",)
+        )
+
+        with (
+            patch.object(_PARENT, "wait_for_save"),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.wait_for_save()
+
+        lines = [line for line in logs.output if "push progress" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(
+            lines[0],
+            r"request req-1 has 4 layers computed, 2 sent, up to 1 being sent, at least 1 not sent yet; "
+            r"the decoder's block addresses are known",
+        )
 
 
 class TestTimelines(unittest.TestCase):

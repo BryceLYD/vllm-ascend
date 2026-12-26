@@ -334,6 +334,7 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
             logger.info("AscendMPPDMultiConnector: start_load_kv kept the worker for %s", ", ".join(kept))
 
     def wait_for_save(self) -> None:
+        self._log_push_progress()
         # A prefiller's worker hands a step's output back only once the push
         # of that step is over, so this is how long the push kept the worker
         # after the forward.
@@ -342,6 +343,45 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         kept = time.perf_counter() - started
         if kept >= 0.001:
             logger.info("AscendMPPDMultiConnector: wait_for_save kept the worker for %d ms", round(kept * 1000))
+
+    def _log_push_progress(self) -> None:
+        """Say how far the push of each prefilling request has got when a forward ends.
+
+        The push child sends a layer once it is computed, but it sends nothing
+        before it has the decoder's block addresses, and it holds the layers
+        computed afterwards until the sends in flight are over. A push that is
+        still long for a small prompt is therefore one that did not overlap
+        the forward, and these counts show whether that happened.
+        """
+        try:
+            worker = self._transfer.connector_worker
+            states, prefilling = worker._reqs_send_state, worker._prefilling_request_ids
+            for request_id in prefilling:
+                state = states[request_id]
+                destinations = list(state.destinations.values())
+                if not destinations:
+                    continue
+                computed = len(state.available_layers)
+                sent = min(len(destination.sent_tokens) for destination in destinations)
+                flying = max(len(destination.pending_layers) for destination in destinations)
+                known = all(
+                    destination.metadata_future is None or destination.metadata_future.done()
+                    for destination in destinations
+                )
+                logger.info(
+                    "AscendMPPDMultiConnector: push progress at the end of the forward: "
+                    "request %s has %d layers computed, "
+                    "%d sent, up to %d being sent, at least %d not sent yet; the decoder's block addresses %s",
+                    request_id,
+                    computed,
+                    sent,
+                    flying,
+                    max(computed - sent - flying, 0),
+                    "are known" if known else "are not known yet",
+                )
+        except Exception:  # noqa: BLE001
+            # The counts are a courtesy of the push child's worker; never let them stop a step.
+            return
 
     def handle_preemptions(self, kv_connector_metadata: Any) -> None:
         # Every step starts here, and the KV pool child waits in it until its
