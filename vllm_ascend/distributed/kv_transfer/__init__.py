@@ -111,6 +111,12 @@ def register_connector():
         "MooncakePushConnector",
     )
 
+    _register_with_class_name_alias(
+        "AscendMPPDMultiConnector",
+        "vllm_ascend.distributed.kv_transfer.ascend_mppd_multi_connector",
+        "AscendMPPDMultiConnector",
+    )
+
     KVConnectorFactory.register_connector(
         "MooncakeHybridConnector",
         "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector",
