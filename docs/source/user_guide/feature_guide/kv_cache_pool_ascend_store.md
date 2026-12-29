@@ -402,7 +402,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
 
     4. Pull only the prefix the decoder is missing, and start the decode node before the prefill node has finished:
 
-        `MultiConnector` gives each request to the first child that reports a hit. On the decode node, a request therefore either pulls its whole prompt from the prefill node and ignores the KV pool, or loads the pool part and recomputes the rest. To let a request use both sources, with the prefix loaded from the KV pool and only the rest pulled from the prefill node, replace `MultiConnector` with `AscendMPPDMultiConnector` in the `kv-transfer-config` of both nodes. The decode node also needs `enable_lookup: true` on its `AscendStoreConnector` child, and the prefill node a fixed `engine_id`:
+        `MultiConnector` gives each request to the first child that reports a hit. On the decode node, a request therefore either pulls its whole prompt from the prefill node and ignores the KV pool, or loads the pool part and recomputes the rest. To let a request use both sources, with the prefix loaded from the KV pool and only the rest pulled from the prefill node, replace `MultiConnector` with `AscendMPPDMultiConnector` in the `kv-transfer-config` of both nodes. The decode node also needs `enable_lookup: true` on its `AscendStoreConnector` child, and the prefill node a fixed `engine_id` in its `kv-transfer-config`:
 
         ```json
         {
@@ -443,7 +443,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
 
         `AscendMPPDMultiConnector` has the following limits. It needs a model with one full-attention KV cache group. The `AscendStoreConnector` child has to load whole blocks synchronously, so `use_layerwise` and `load_async` are not supported. Outside these limits the connector behaves as `MultiConnector`.
 
-        The example proxy waits for the prefill node's response before it sends a request to the decode node, so the decode node starts after the prefill node has finished. To let the decode node load the pool part while the prefill node computes, start the proxy with `--concurrent`. Also pass `--prefiller-kv-port` with the prefill node's `kv_port` and `--prefiller-engine-id` with the `engine_id` from the prefill node's `kv-transfer-config`:
+        The example proxy waits for the prefill node's response before it sends a request to the decode node, so the decode node starts after the prefill node has finished. To let the decode node load the pool part while the prefill node computes, start the proxy with `--concurrent`. Also pass `--prefiller-kv-port` with the prefill node's `kv_port` and `--prefiller-engine-id` with the prefill node's full engine id. The platform appends a random suffix to the configured `engine_id` when the engine starts, so the configured value alone does not identify the prefill node: take the full id from the prefill node's log, where it appears once the engine is up (`grep -oE "<engine_id>-[0-9a-f]{32}" <prefill log> | head -n 1`):
 
         ```shell
         python vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
@@ -454,7 +454,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
             --decoder-ports 8200 \
             --concurrent \
             --prefiller-kv-port 20001 \
-            --prefiller-engine-id prefill
+            --prefiller-engine-id prefill-0f1e2d3c4b5a69788796a5b4c3d2e1f0
         ```
 
         With both legs sent at once, the decode node does not know the blocks of the prefill node when the request arrives. Its `MooncakeConnectorV1` asks the prefill node every few milliseconds whether the request has finished there, and pulls the remaining blocks once it has. It names the request on the prefill node by the decode node's own request id, so a proxy that sends both legs at once has to send them with the same `X-Request-Id`, and both nodes have to run with `VLLM_DISABLE_REQUEST_ID_RANDOMIZATION=1` so that both derive the same request id from it. `wait_prefill_timeout` in the `kv_connector_extra_config` of the decode node's `MooncakeConnectorV1` child sets how long to wait. The default is 120 seconds. It has to stay below the prefill node's `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`, which is when the prefill node frees the blocks of a request that the decode node has not confirmed.

@@ -122,8 +122,9 @@
 #     --prefiller-kv-port 20001 \
 #     --prefiller-engine-id prefill
 #
-# --prefiller-kv-port is the kv_port of the prefiller's connector and
-# --prefiller-engine-id the engine_id in its kv-transfer-config. On the
+# --prefiller-kv-port is the kv_port of the prefiller's connector, and
+# --prefiller-engine-id its full engine id as its log shows it (the configured
+# engine_id plus a random suffix the platform adds at start). On the
 # decoder, set kv_load_failure_policy to recompute if a request should be
 # computed locally when the prefiller does not answer in time.
 #
@@ -872,7 +873,7 @@ def parse_args() -> argparse.Namespace:
         "--prefiller-engine-id",
         type=str,
         default=None,
-        help="The engine_id set in the prefiller's kv-transfer-config. Required with --concurrent.",
+        help="The prefiller's full engine id as its log shows it: the configured engine_id followed by a random suffix. Required with --concurrent.",
     )
     parser.add_argument(
         "--log-level",
