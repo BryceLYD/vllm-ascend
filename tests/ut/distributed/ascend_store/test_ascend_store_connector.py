@@ -32,7 +32,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_conne
     AscendStoreKVEvents,
     LookupKeyServer,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    AscendConnectorMetadata,
+    AscendStoreKVConnectorWorkerMetadata,
+)
 
 # isort: on
 
@@ -1066,3 +1069,37 @@ class TestAscendStoreResetCache(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStoreTimingsInWorkerMetadata(unittest.TestCase):
+    """The store times the workers hand to the scheduler, merged across the TP ranks."""
+
+    def test_each_request_keeps_its_earliest_start_and_latest_end(self):
+        first = AscendStoreKVConnectorWorkerMetadata(
+            {7: 1}, {"r1": (100.0, 101.0, 103.0, True), "r2": (100.0, 101.0, 102.0, True)}
+        )
+        second = AscendStoreKVConnectorWorkerMetadata(
+            {7: 1, 8: 1}, {"r1": (100.5, 100.5, 104.0, True), "r3": (100.0, 102.0, 105.0, False)}
+        )
+
+        merged = first.aggregate(second)
+
+        self.assertEqual(merged.completed_events, {7: 2, 8: 1})
+        self.assertEqual(
+            merged.store_timings,
+            {
+                "r1": (100.0, 100.5, 104.0, True),
+                "r2": (100.0, 101.0, 102.0, True),
+                "r3": (100.0, 102.0, 105.0, False),
+            },
+        )
+
+    def test_a_failure_on_one_rank_is_a_failure(self):
+        merged = AscendStoreKVConnectorWorkerMetadata({}, {"r1": (100.0, 101.0, 103.0, True)}).aggregate(
+            AscendStoreKVConnectorWorkerMetadata({}, {"r1": (100.0, 101.0, 103.0, False)})
+        )
+
+        self.assertEqual(merged.store_timings["r1"], (100.0, 101.0, 103.0, False))
+
+    def test_nothing_reported_is_empty(self):
+        self.assertEqual(AscendStoreKVConnectorWorkerMetadata().store_timings, {})
