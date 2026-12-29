@@ -30,12 +30,20 @@ which the pool does in a thread of the worker after the request has
 finished: how long after the store was queued the request was in the
 pool, how long the store itself took, and how much of that was spent
 waiting behind the stores of other requests.
+
+The worker also writes one line for each request in each of its steps
+with what the step did for it: how many tokens the KV pool child read
+and how long that took, how long the forward took and how many tokens of
+the request it computed, and on the prefiller how many tokens the push
+carries and how long the worker waited for it after the forward. A
+request that takes several steps gets one line per step.
 """
 
 from __future__ import annotations
 
 # Standard
 import time
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import logger
@@ -74,6 +82,21 @@ PUSH_CONNECTOR_NAME = "MooncakePushConnector"
 # push selection fits here. The pull selection leaves the request to the
 # parent, whose first-hit-wins rule would recompute the pool part.
 PUSH_SELECTOR_NAME = "MooncakeConnectorV2"
+
+
+@dataclass
+class _WorkerStep:
+    """What the worker did in one step, until its line is written. Only for the log.
+
+    ``loads`` holds the ids of the requests the KV pool child reads for in
+    this step, with the number of tokens filled in once the read is over.
+    """
+
+    loads: dict[str, int] = field(default_factory=dict)
+    pool_read_ms: float = 0.0
+    loaded_at: float | None = None
+    forward_ms: float = 0.0
+    push_wait_ms: float = 0.0
 
 
 class AscendMPPDMultiConnector(AscendMultiConnector):
@@ -118,6 +141,12 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         # The KV cache groups whose blocks the pool and the push fill.
         self._transfer_group_ids: tuple[int, ...] = tuple(kv_cache_config.transfer_group_ids)
         self._merges = self._can_merge(vllm_config, kv_cache_config)
+        # Which side this engine is on, and the step the worker is in now.
+        self._side = (
+            RequestTimeline.PREFILLER if vllm_config.kv_transfer_config.is_kv_producer else RequestTimeline.DECODER
+        )
+        self._step: _WorkerStep | None = None
+        _log_bytes_per_token(kv_cache_config, vllm_config.parallel_config.tensor_parallel_size)
 
     def _can_merge(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> bool:
         """Whether both children can serve one request at the same time."""
@@ -365,6 +394,8 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
             if meta is None:
                 continue
             merged = meta if merged is None else merged.aggregate(meta)
+        # A step whose wait_for_save was deferred still gets its line.
+        self._flush_step()
         return merged
 
     def start_load_kv(self, forward_context, **kwargs: Any) -> None:
@@ -372,6 +403,7 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         # it first lets the pool load move data at the same time. A pool
         # child that loads synchronously returns once its read is over, so
         # the time each child takes says how long the worker was kept.
+        step = _WorkerStep(loads=self._pool_loads())
         started = time.perf_counter()
         kept: list[str] = []
         for index, connector in enumerate(self._connectors_in_load_order()):
@@ -379,20 +411,137 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
             ended = time.perf_counter()
             if ended - started >= 0.001:
                 kept.append(f"{self._child_name(connector, index)} {round((ended - started) * 1000)} ms")
+            if step.loads and connector is self._pool:
+                step.pool_read_ms = (ended - started) * 1000
             started = ended
+        step.loaded_at = started
+        self._step = step
         if kept:
             logger.info("AscendMPPDMultiConnector: start_load_kv kept the worker for %s", ", ".join(kept))
 
     def wait_for_save(self) -> None:
         self._log_push_progress()
+        step = getattr(self, "_step", None)
+        if step is not None and step.loaded_at is not None:
+            step.forward_ms = (time.perf_counter() - step.loaded_at) * 1000
         # A prefiller's worker hands a step's output back only once the push
         # of that step is over, so this is how long the push kept the worker
         # after the forward.
         started = time.perf_counter()
         super().wait_for_save()
-        kept = time.perf_counter() - started
-        if kept >= 0.001:
-            logger.info("AscendMPPDMultiConnector: wait_for_save kept the worker for %d ms", round(kept * 1000))
+        ended = time.perf_counter()
+        if step is not None:
+            step.push_wait_ms = (ended - started) * 1000
+            self._flush_step()
+        if ended - started >= 0.001:
+            logger.info(
+                "AscendMPPDMultiConnector: wait_for_save kept the worker for %d ms", round((ended - started) * 1000)
+            )
+
+    def _flush_step(self) -> None:
+        """Write the line of the step that is over, if there is one."""
+        step, self._step = getattr(self, "_step", None), None
+        if step is not None:
+            self._log_step(step)
+
+    def _log_step(self, step: _WorkerStep) -> None:
+        """Say what the step did for each request in it.
+
+        The pool child's metadata names the requests it reads for and how
+        many tokens each gets. The push child's worker knows, for each
+        request computed in the step, where the push starts, how many tokens
+        it carries and how many tokens of the request are computed by now.
+        """
+        try:
+            reads = self._pool_reads(step)
+            pushes = self._push_state() if self._side == RequestTimeline.PREFILLER else {}
+            side = self._side
+            for request_id, (start, count, before, computed) in pushes.items():
+                read = reads.get(request_id, 0)
+                logger.info(
+                    "AscendMPPDMultiConnector: work of request %s in one step on the %s: "
+                    "the KV pool read %d tokens in %d ms; the forward took %d ms, "
+                    "computing tokens %d to %d; "
+                    "waiting for the push of %d tokens from token %d took %d ms",
+                    request_id,
+                    side,
+                    read,
+                    round(step.pool_read_ms) if read else 0,
+                    round(step.forward_ms),
+                    before,
+                    computed,
+                    count,
+                    start,
+                    round(step.push_wait_ms),
+                )
+            for request_id, tokens in reads.items():
+                if request_id not in pushes:
+                    logger.info(
+                        "AscendMPPDMultiConnector: work of request %s in one step on the %s: "
+                        "the KV pool read %d tokens in %d ms; the forward took %d ms",
+                        request_id,
+                        side,
+                        tokens,
+                        round(step.pool_read_ms),
+                        round(step.forward_ms),
+                    )
+        except Exception:  # noqa: BLE001
+            # The counts are a courtesy of the children's workers; never let them stop a step.
+            return
+
+    def _pool_loads(self) -> dict[str, int]:
+        """The requests the KV pool child reads for in this step, with no token count yet."""
+        pool = self._pool
+        if pool is None or not pool.has_connector_metadata():
+            return {}
+        try:
+            return {
+                request.req_id: 0
+                for request in pool._get_connector_metadata().requests
+                if request.load_spec is not None and request.load_spec.can_load
+            }
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _pool_reads(self, step: _WorkerStep) -> dict[str, int]:
+        """How many tokens the KV pool child read in this step, by request; the pool child notes it in its metadata."""
+        pool = self._pool
+        if not step.loads or pool is None or not pool.has_connector_metadata():
+            return {}
+        try:
+            reads = {}
+            for request in pool._get_connector_metadata().requests:
+                spec = request.load_spec
+                if request.req_id in step.loads and spec is not None:
+                    reads[request.req_id] = spec.token_len or spec.kvpool_cached_tokens
+            return reads
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _push_state(self) -> dict[str, tuple[int, int, int, int]]:
+        """By request id: where the push starts and how many tokens it carries; how many tokens of the
+        request are computed, and how many this step added."""
+        worker = getattr(self._transfer, "connector_worker", None) if self._transfer is not None else None
+        states = getattr(worker, "_reqs_send_state", None)
+        prefilling = getattr(worker, "_prefilling_request_ids", None) or ()
+        if not isinstance(states, dict):
+            return {}
+        result: dict[str, tuple[int, int, int, int]] = {}
+        for request_id in prefilling:
+            state = states.get(request_id)
+            destinations = list(state.destinations.values()) if state is not None else []
+            if not destinations:
+                continue
+            params = destinations[0].transfer_params
+            computed = max((end for end, _ in state.available_layers.values()), default=0)
+            before = getattr(state.metadata, "num_computed_tokens", 0)
+            result[request_id] = (
+                params["num_computed_tokens"],
+                params["num_external_tokens"],
+                before,
+                computed,
+            )
+        return result
 
     def _log_push_progress(self) -> None:
         """Say how far the push of each prefilling request has got when a forward ends.
@@ -455,6 +604,24 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         if self._transfer is None:
             return list(self._connectors)
         return [self._transfer] + [c for c in self._connectors if c is not self._transfer]
+
+
+def _log_bytes_per_token(kv_cache_config: Any, tp_size: int) -> None:
+    """Say once how large the KV of one token is here, so tokens can be turned into bytes."""
+    try:
+        spec = kv_cache_config.kv_cache_groups[0].kv_cache_spec
+        per_block, block_size = int(spec.page_size_bytes), int(spec.block_size)
+        if per_block > 0 and block_size > 0 and tp_size > 0:
+            logger.info(
+                "AscendMPPDMultiConnector: one block of %d tokens of KV is %d bytes on each of the %d TP ranks here, "
+                "%d bytes per token on all ranks together",
+                block_size,
+                per_block,
+                tp_size,
+                per_block // block_size * tp_size,
+            )
+    except Exception:  # noqa: BLE001
+        return
 
 
 def _children_by_name(vllm_config: VllmConfig, connectors: list) -> dict[str, Any]:

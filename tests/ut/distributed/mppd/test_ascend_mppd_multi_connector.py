@@ -20,7 +20,7 @@ from vllm_ascend.distributed.kv_transfer.ascend_mppd_multi_connector import (
     _first_child,
     _push_child,
 )
-from vllm_ascend.distributed.kv_transfer.mppd_merge import KVSourcePlan
+from vllm_ascend.distributed.kv_transfer.mppd_merge import KVSourcePlan, RequestTimeline
 
 BLOCK_SIZE = 128
 # The class this connector inherits from, which provides the MultiConnector
@@ -546,6 +546,112 @@ class TestStartLoad(unittest.TestCase):
             r"request req-1 has 4 layers computed, 2 sent, up to 1 being sent, at least 1 not sent yet; "
             r"the decoder's block addresses are known",
         )
+
+
+class TestStepLines(unittest.TestCase):
+    """The worker's line for each request in a step: what the step did for it."""
+
+    @staticmethod
+    def _pool_reading(harness: _Harness, tokens: int) -> None:
+        harness.connector._side = RequestTimeline.PREFILLER
+        harness.connector._step = None
+        request = SimpleNamespace(
+            req_id="req-1",
+            load_spec=SimpleNamespace(can_load=True, token_len=0, kvpool_cached_tokens=tokens),
+        )
+        harness.pool.has_connector_metadata.return_value = True
+        harness.pool._get_connector_metadata.return_value = SimpleNamespace(requests=[request])
+
+    @staticmethod
+    def _pushing(harness: _Harness, start: int, count: int, computed: int, before: int) -> None:
+        worker = harness.transfer.connector_worker
+        state = SimpleNamespace(
+            destinations={
+                0: SimpleNamespace(transfer_params={"num_computed_tokens": start, "num_external_tokens": count})
+            },
+            available_layers={"k": (computed, None), "v": (computed, None)},
+            metadata=SimpleNamespace(num_computed_tokens=before),
+        )
+        worker._reqs_send_state = {"req-1": state}
+        worker._prefilling_request_ids = ("req-1",)
+
+    def _step(self, harness: _Harness) -> list[str]:
+        with (
+            patch.object(time, "perf_counter", side_effect=_clock(0.01)),
+            patch.object(_PARENT, "wait_for_save"),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.start_load_kv(None)
+            harness.connector.wait_for_save()
+        return [line for line in logs.output if "work of request" in line]
+
+    def test_a_prefiller_step_names_the_pool_read_the_forward_and_the_push(self):
+        harness = _Harness(pool_tokens=256)
+        self._pool_reading(harness, 256)
+        self._pushing(harness, start=256, count=359, computed=615, before=256)
+
+        lines = self._step(harness)
+
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(
+            lines[0],
+            r"work of request req-1 in one step on the prefiller: the KV pool read 256 tokens in 10 ms; "
+            r"the forward took 10 ms, computing tokens 256 to 615; "
+            r"waiting for the push of 359 tokens from token 256 took 10 ms$",
+        )
+
+    def test_a_step_without_a_pool_read_says_so(self):
+        harness = _Harness(pool_tokens=0)
+        harness.connector._side = RequestTimeline.PREFILLER
+        harness.connector._step = None
+        self._pushing(harness, start=0, count=615, computed=615, before=0)
+
+        lines = self._step(harness)
+
+        self.assertRegex(lines[0], r"the KV pool read 0 tokens in 0 ms; the forward took")
+
+    def test_a_decoder_step_names_the_pool_read_and_the_forward(self):
+        harness = _Harness(pool_tokens=256)
+        self._pool_reading(harness, 7936)
+        harness.connector._side = RequestTimeline.DECODER
+
+        lines = self._step(harness)
+
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(
+            lines[0],
+            r"work of request req-1 in one step on the decoder: the KV pool read 7936 tokens in 10 ms; "
+            r"the forward took 10 ms$",
+        )
+
+    def test_a_step_that_does_nothing_for_a_request_writes_no_line(self):
+        harness = _Harness(pool_tokens=0)
+        harness.connector._side = RequestTimeline.DECODER
+        harness.connector._step = None
+
+        with (
+            patch.object(time, "perf_counter", side_effect=_clock(0.01)),
+            patch.object(_PARENT, "wait_for_save"),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.start_load_kv(None)
+            harness.connector.wait_for_save()
+
+        self.assertEqual([line for line in logs.output if "work of request" in line], [])
+
+    def test_a_step_whose_wait_is_deferred_still_gets_its_line(self):
+        harness = _Harness(pool_tokens=256)
+        self._pool_reading(harness, 256)
+        harness.connector._side = RequestTimeline.DECODER
+
+        with (
+            patch.object(time, "perf_counter", side_effect=_clock(0.01)),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.start_load_kv(None)
+            harness.connector.build_connector_worker_meta()
+
+        self.assertEqual(len([line for line in logs.output if "work of request" in line]), 1)
 
 
 class TestTimelines(unittest.TestCase):
