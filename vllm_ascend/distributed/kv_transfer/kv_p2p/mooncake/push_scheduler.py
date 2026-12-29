@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Layerwise proxy dispatch and scheduler metadata service for Mooncake Push."""
 
+import re
 import threading
 import time
 from collections.abc import Mapping
@@ -31,6 +32,19 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
+
+# The proxy registers a request under the id it sent. An engine may append a
+# random suffix of nine characters (`-` + 8 hex, vLLM PR #27987) to that id;
+# current vLLM leaves the id alone when
+# VLLM_DISABLE_REQUEST_ID_RANDOMIZATION is set. Strip such a suffix when the
+# id carries one, so the proxy hears its own id either way.
+_ENGINE_ID_SUFFIX = re.compile(r"-[0-9a-f]{8}$")
+
+
+def proxy_request_id(request_id: str) -> str:
+    """The id the proxy registered for this request, without an engine's random suffix."""
+    match = _ENGINE_ID_SUFFIX.search(request_id)
+    return request_id[: match.start()] if match else request_id
 
 
 class MooncakePushMetadataThread(MooncakeMetadataThread):
@@ -104,7 +118,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 # Health probes complete locally without dispatching P through the proxy.
                 return
             # The proxy matches external IDs; workers retain the full D ID.
-            external_request_id = request.request_id[:-9]
+            external_request_id = proxy_request_id(request.request_id)
             message = dict(
                 request_id=external_request_id,
                 remote_request_id=request.request_id,
