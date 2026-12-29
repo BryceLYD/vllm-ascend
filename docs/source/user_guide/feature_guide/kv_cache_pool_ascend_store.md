@@ -461,6 +461,15 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
 
         When the prefill node does not answer in time, the blocks to pull are reported as failed to load. With `kv_load_failure_policy` set to `recompute`, the decode node computes them itself. With the default, `fail`, the request fails. `--concurrent` supports one prefill node and does not support context parallel.
 
+        Where a request's time goes: the connector writes one `INFO` line for each request on each node. On the decode node it is written when the request takes its first step, on the prefill node once the KV pool has stored the request:
+
+        ```text
+        AscendMPPDMultiConnector: timings of request <id> on the decoder: seen at 1766477717.123; lookup 15 ms; allocated 1 ms after the lookup; kv ready 180 ms after the allocation; first step 62 ms after that; in all 258 ms
+        AscendMPPDMultiConnector: timings of request <id> on the prefiller: seen at 1766477717.190; lookup 12 ms; allocated 2 ms after the lookup; prefill finished 135 ms after the allocation; in all 149 ms; stored into the pool 17120 ms after the store was queued (the store itself took 17090 ms, 30 ms of it waiting behind other stores)
+        ```
+
+        `kv ready` is when the pull reported the request done, so on the decode node `allocated → kv ready` covers the request reaching the prefill node, the prefill node's computing, and the pull. Each time counts from the point before it, and `seen at` is a Unix time in seconds. The lookup also logs how the prompt was split: `AscendMPPDMultiConnector: request <id> takes 7936 tokens from the KV pool and 576 from the pull, which starts at token 7936`. The worker adds one line for each request in each of its steps with what the step did for it, `AscendMPPDMultiConnector: work of request <id> in one step on the prefiller: the KV pool read 7936 tokens in 56 ms; the forward took 180 ms, computing tokens 7936 to 8512`, and says at start how many bytes one block of KV takes on each TP rank. The pull child adds two: `MooncakeConnectorV1: request <id> waited 240 ms for the prefiller to finish, pulling 576 tokens` when a pull that waited for the prefiller starts, and `MooncakeConnectorV1: pull of request <id> moved 5 blocks in 37 ms` when the request's transfers are over. At start the connector also says how many bytes one block of KV takes on each TP rank, so tokens can be read as bytes.
+
 === "PD-Mixed Scenario"
 
     ##### pd_mix.sh

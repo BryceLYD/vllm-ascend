@@ -562,6 +562,12 @@ class KVCacheRecvingThread(threading.Thread):
         self.request_task_counts: defaultdict[str, int] = defaultdict(int)
         self.finished_request_markers: set[str] = set()
         self.request_task_counts_lock = threading.Lock()
+        # Only for the log: when the first transfer of a request started here
+        # and how many blocks its transfers moved, so that the line written
+        # when the last one is over can say how long the pull took.
+        self.pull_started: dict[str, float] = {}
+        self.pull_blocks: defaultdict[str, int] = defaultdict(int)
+        self.pull_timing_lock = threading.Lock()
 
         self.task_tracker = KVCacheTaskTracker()
 
@@ -896,6 +902,11 @@ class KVCacheRecvingThread(threading.Thread):
         remote_port_send_num = req_meta["remote_port_send_num"]
         all_task_done = req_meta["all_task_done"]
         transfer_failed = self._is_failed_recv_request(request_id)
+        # Only for the log: the pull's time runs from the first transfer of
+        # the request to the end of its last one.
+        with self.pull_timing_lock:
+            self.pull_started.setdefault(request_id, time.perf_counter())
+            self.pull_blocks[request_id] += sum(len(blocks) for blocks in req_meta["remote_block_ids"] if blocks)
 
         try:
             if transfer_failed:
@@ -935,6 +946,17 @@ class KVCacheRecvingThread(threading.Thread):
                     self.task_tracker.update_done_task_count(request_id)
                 else:
                     self.task_tracker.update_done_task_count(request_id, report_completion=False)
+                with self.pull_timing_lock:
+                    first_started = self.pull_started.pop(request_id, None)
+                    blocks = self.pull_blocks.pop(request_id, 0)
+                if first_started is not None:
+                    logger.info(
+                        "MooncakeConnectorV1: pull of request %s moved %d blocks in %d ms%s",
+                        request_id,
+                        blocks,
+                        round((time.perf_counter() - first_started) * 1000),
+                        " (failed)" if transfer_failed else "",
+                    )
                 with self.proc_not_transfer_request_lock:
                     self.proc_not_transfer_request.pop(remote_request_id, None)
             self.request_queue.task_done()
@@ -4405,8 +4427,19 @@ class MooncakeConnectorWorker:
             meta.remote_request_id,
             meta.num_external_tokens,
         )
+
         # The receiving thread hands back the pull with the prefiller's blocks.
-        self.kv_recv_thread.add_pending_request(pull, lambda waited: self._start_pull(waited.request_id, waited.meta))
+        def on_ready(waited: PendingPull) -> None:
+            # Only for the log: how long the pull waited for the prefiller.
+            logger.info(
+                "MooncakeConnectorV1: request %s waited %d ms for the prefiller to finish, pulling %d tokens",
+                waited.request_id,
+                round((time.monotonic() - waited.started_at) * 1000),
+                waited.meta.num_external_tokens,
+            )
+            self._start_pull(waited.request_id, waited.meta)
+
+        self.kv_recv_thread.add_pending_request(pull, on_ready)
 
     def _get_prefill_query_port(self, req_id: str, meta: ReqMeta) -> int:
         """The handshake port of a prefiller worker that holds the finished request."""

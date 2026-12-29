@@ -2,7 +2,9 @@
 """Unit tests for AscendMPPDMultiConnector, which combines the KV pool and the PD transfer."""
 
 # Standard
+import time
 import unittest
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -10,9 +12,10 @@ from unittest.mock import MagicMock, patch
 import tests.ut.distributed.mppd._env  # noqa: F401, E402
 from tests.ut.distributed.mppd._env import mock_deps
 from vllm_ascend.distributed.kv_transfer.ascend_mppd_multi_connector import (
+    STORE_REPORT_WAIT,
     AscendMPPDMultiConnector,
 )
-from vllm_ascend.distributed.kv_transfer.mppd_merge import KVSourcePlan
+from vllm_ascend.distributed.kv_transfer.mppd_merge import KVSourcePlan, RequestTimeline
 
 BLOCK_SIZE = 128
 # The class this connector inherits from, which provides the MultiConnector
@@ -62,8 +65,11 @@ class _Harness:
         self.connector._pool = self.pool
         self.connector._transfer = self.transfer
         self.connector._plans = {}
+        self.connector._timelines = {}
         self.connector._block_size = BLOCK_SIZE
         self.connector._merges = True
+        self.connector._side = RequestTimeline.DECODER
+        self.connector._step = None
 
     def lookup(self, request: MagicMock, num_computed_tokens: int = 0) -> tuple[int, bool]:
         return self.connector.get_num_new_matched_tokens(request, num_computed_tokens)
@@ -411,3 +417,216 @@ class TestCanMerge(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSplitLog(unittest.TestCase):
+    def test_the_split_is_logged_once(self):
+        harness = _Harness(pool_tokens=256)
+        request = _request(615)
+
+        with self.assertLogs("vllm", level="INFO") as logs:
+            harness.lookup(request)
+
+        lines = [line for line in logs.output if "takes 256 tokens from the KV pool and 359 from the pull" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("which starts at token 256", lines[0])
+
+    def test_a_request_that_is_not_merged_logs_no_split(self):
+        # 整条 prompt 都在池里时没有可拆的分段，请求落到父类。
+        harness = _Harness(pool_tokens=615)
+        request = _request(615)
+
+        with (
+            patch.object(_PARENT, "get_num_new_matched_tokens", return_value=(615, True)),
+            self.assertNoLogs("vllm", level="INFO"),
+        ):
+            harness.lookup(request)
+
+
+class TestTimelines(unittest.TestCase):
+    """Each request leaves one line with the time it reached each point of its path."""
+
+    @staticmethod
+    def _output(recving: frozenset[str] = frozenset()) -> MagicMock:
+        output = MagicMock()
+        output.finished_recving = recving or None
+        output.finished_sending = None
+        output.kv_connector_worker_meta = None
+        return output
+
+    def _decoder_request(self, harness: _Harness) -> MagicMock:
+        request = _request(
+            615, remote_block_ids=((0, 1, 2, 3),), remote_engine_id="pe", remote_host="10.0.0.2", remote_port=20001
+        )
+        with patch.object(_PARENT, "update_state_after_alloc"):
+            harness.lookup(request)
+            harness.allocate(request, _Blocks(615, prefix_cached_tokens=0), 615)
+        return request
+
+    def test_the_decoder_line_is_logged_at_the_first_step(self):
+        harness = _Harness(pool_tokens=256)
+        request = self._decoder_request(harness)
+        step = MagicMock()
+        step.num_scheduled_tokens = {"req-1": 615}
+
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            patch.object(_PARENT, "build_connector_meta", return_value="metadata", create=True),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.update_connector_output(self._output(recving=frozenset({"req-1"})))
+            harness.connector.build_connector_meta(step)
+
+        lines = [line for line in logs.output if "timings of request req-1 on the decoder" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(
+            lines[0],
+            r"seen at [\d.]+; lookup \d+ ms; allocated \d+ ms after the lookup; "
+            r"kv ready \d+ ms after the allocation; "
+            r"first step \d+ ms after that; in all \d+ ms",
+        )
+        # The line is the decoder's last word; the record goes when the request ends.
+        with patch.object(_PARENT, "request_finished_all_groups", return_value=(False, None)):
+            harness.connector.request_finished_all_groups(request, ([0, 1],))
+        self.assertEqual(harness.connector._timelines, {})
+
+    def _prefiller_request(self, harness: _Harness) -> MagicMock:
+        request = _request(615)
+        request.kv_transfer_params = {"do_remote_decode": True}
+        with (
+            patch.object(_PARENT, "get_num_new_matched_tokens", return_value=(0, False)),
+            patch.object(_PARENT, "update_state_after_alloc"),
+            self.assertNoLogs("vllm", level="INFO"),
+        ):
+            harness.lookup(request)
+            harness.allocate(request, _Blocks(615, prefix_cached_tokens=0), 0)
+        return request
+
+    @staticmethod
+    def _store_report(queued_at: float, started_at: float, done_at: float, succeeded: bool = True) -> MagicMock:
+        output = MagicMock()
+        output.finished_recving = None
+        output.finished_sending = None
+        output.kv_connector_worker_meta.store_timings = {"req-1": (queued_at, started_at, done_at, succeeded)}
+        return output
+
+    def test_the_prefiller_line_waits_for_the_pool_to_report_the_store(self):
+        harness = _Harness(pool_tokens=0)
+        harness.connector._timelines = {}
+        request = self._prefiller_request(harness)
+
+        with (
+            patch.object(_PARENT, "request_finished_all_groups", return_value=(False, None)),
+            self.assertNoLogs("vllm", level="INFO"),
+        ):
+            harness.connector.request_finished_all_groups(request, ([0, 1],))
+        self.assertEqual(list(harness.connector._timelines), ["req-1"])
+
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.update_connector_output(
+                self._store_report(queued_at=100.0, started_at=100.5, done_at=103.25)
+            )
+
+        lines = [line for line in logs.output if "timings of request req-1 on the prefiller" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(
+            lines[0],
+            r"prefill finished \d+ ms after the allocation; in all \d+ ms; "
+            r"stored into the pool 3250 ms after the store was queued "
+            r"\(the store itself took 2750 ms, 500 ms of it waiting behind other stores\)$",
+        )
+        self.assertEqual(harness.connector._timelines, {})
+
+    def test_the_prefiller_line_without_a_store_report_is_written_after_the_wait(self):
+        harness = _Harness(pool_tokens=0)
+        harness.connector._timelines = {}
+        request = self._prefiller_request(harness)
+        with patch.object(_PARENT, "request_finished_all_groups", return_value=(False, None)):
+            harness.connector.request_finished_all_groups(request, ([0, 1],))
+
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            self.assertNoLogs("vllm", level="INFO"),
+        ):
+            harness.connector.update_connector_output(self._output())
+        self.assertEqual(list(harness.connector._timelines), ["req-1"])
+
+        later = time.time() + STORE_REPORT_WAIT + 1
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            patch("vllm_ascend.distributed.kv_transfer.ascend_mppd_multi_connector.time.time", return_value=later),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.update_connector_output(self._output())
+
+        lines = [line for line in logs.output if "timings of request req-1 on the prefiller" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].endswith("stored into the pool not reported"))
+        self.assertEqual(harness.connector._timelines, {})
+
+
+class TestStepLines(unittest.TestCase):
+    """The worker's line for each request in a step: what the step did for it."""
+
+    @staticmethod
+    def _pool_reading(
+        harness: _Harness, tokens: int, computed_from: int, computed_to: int, can_load: bool = True
+    ) -> None:
+        harness.connector._side = RequestTimeline.PREFILLER
+        harness.connector._step = None
+        request = SimpleNamespace(
+            req_id="req-1",
+            load_spec=SimpleNamespace(can_load=can_load, token_len=0, kvpool_cached_tokens=tokens),
+            computed_prefix_tokens=computed_from,
+            target_token_len=computed_to,
+        )
+        harness.pool.has_connector_metadata.return_value = True
+        harness.pool._get_connector_metadata.return_value = SimpleNamespace(requests=[request])
+
+    def _step(self, harness: _Harness) -> list[str]:
+        with (
+            patch.object(time, "perf_counter", side_effect=lambda: 1.0),
+            patch.object(_PARENT, "wait_for_save"),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.start_load_kv(None)
+            harness.connector.wait_for_save()
+        return [line for line in logs.output if "work of request" in line]
+
+    def test_a_prefiller_step_names_the_pool_read_the_forward_and_the_tokens_computed(self):
+        harness = _Harness(pool_tokens=256)
+        self._pool_reading(harness, 256, computed_from=256, computed_to=615)
+
+        lines = self._step(harness)
+
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(
+            lines[0],
+            r"work of request req-1 in one step on the prefiller: the KV pool read 256 tokens in 0 ms; "
+            r"the forward took 0 ms, computing tokens 256 to 615$",
+        )
+
+    def test_a_decoder_step_names_the_pool_read_and_the_forward_only(self):
+        harness = _Harness(pool_tokens=256)
+        self._pool_reading(harness, 7936, computed_from=8511, computed_to=8512)
+        harness.connector._side = RequestTimeline.DECODER
+
+        lines = self._step(harness)
+
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(
+            lines[0],
+            r"work of request req-1 in one step on the decoder: the KV pool read 7936 tokens in 0 ms; "
+            r"the forward took 0 ms$",
+        )
+
+    def test_a_step_without_a_pool_read_says_so(self):
+        harness = _Harness(pool_tokens=0)
+        self._pool_reading(harness, 0, computed_from=0, computed_to=615, can_load=False)
+
+        lines = self._step(harness)
+
+        self.assertRegex(lines[0], r"the KV pool read 0 tokens in 0 ms; the forward took 0 ms")

@@ -638,6 +638,43 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         keys, addrs, sizes = store.put_calls[0]
         self.assertEqual((len(keys), addrs, sizes), (1, [[1016]], [[16]]))
 
+    def _store_with_clock(self, put_result=None):
+        """Store one request while a fake clock stands still at set times; return the timing."""
+        thread, store = self._make_thread([0])
+        thread.token_database = make_projected_database()
+        thread.block_size = [16, 16]
+        store.exists = MagicMock(return_value=[0])
+        if put_result is not None:
+            store.put = MagicMock(return_value=put_result)
+        request = make_projected_request(1)
+        clock = SimpleNamespace(now=100.0)
+        real_store = thread._handle_stored_request
+
+        def store_and_advance(meta):
+            clock.now = 103.0  # the put itself is over
+            return real_store(meta)
+
+        thread._handle_stored_request = store_and_advance
+        with patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.time.time",
+            side_effect=lambda: clock.now,
+        ):
+            thread.add_stored_request(request)  # queued at 100.0
+            thread.request_queue.put(request)
+            clock.now = 101.0  # the store thread starts it, after waiting behind other stores
+            thread._handle_request(request)
+        timing = thread.pop_store_timings()[request.req_id]
+        self.assertEqual(thread.pop_store_timings(), {})
+        return timing
+
+    def test_the_store_of_a_request_is_timed_from_the_queue_to_its_end(self):
+        timing = self._store_with_clock()
+        # queued at 100.0, started at 101.0, done at 103.0, succeeded
+        self.assertEqual(timing, (100.0, 101.0, 103.0, True))
+
+    def test_a_failed_store_is_timed_too_and_said_to_have_failed(self):
+        self.assertEqual(self._store_with_clock(put_result=False), (100.0, 101.0, 103.0, False))
+
     def test_save_keeps_checks_for_align_state_slots(self):
         thread, store = self._make_thread()
         thread.group_uses_align_state = [True]

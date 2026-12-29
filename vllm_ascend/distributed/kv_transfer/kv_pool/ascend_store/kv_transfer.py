@@ -564,6 +564,13 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         # publish correct KV events without copying the full request history on
         # the normal Decode path.
         self._retry_token_ids: dict[str, tuple[int, list[int]]] = {}
+        # When the store of each request ran, as time.time() values: queued
+        # here, started and finished by this thread, and whether it succeeded.
+        # The worker hands them to the scheduler each step, which logs them
+        # with the request's other points in time. Only for timing.
+        self.store_timings: dict[str, tuple[float, float, float, bool]] = {}
+        self.store_timings_lock = threading.Lock()
+        self._store_queued_at: dict[str, float] = {}
 
     def lookup_store_keys(self, keys: list[str], kv_cache_group_id: int = 0) -> list[bool] | None:
         """Return existence in the logical Decode-key domain.
@@ -612,6 +619,18 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 self._next_local_store_job_id -= 1
             self.finished_requests.discard(req_meta.req_id)
             self.stored_requests.setdefault(req_meta.req_id, set()).add(req_meta.store_job_id)
+            self._store_queued_at[req_meta.req_id] = time.time()
+
+    def pop_store_timings(self) -> dict[str, tuple[float, float, float, bool]]:
+        """When the store of each request ran since the last call; forgotten on return.
+
+        Each value is the time the request was queued, the time this thread
+        started storing it, the time it was done, and whether it succeeded.
+        """
+        with self.store_timings_lock:
+            timings = self.store_timings
+            self.store_timings = {}
+        return timings
 
     def add_save_batch(self, requests: list[ReqMeta]) -> KVCacheStoreBatch:
         """Queue requests followed by a fence that completes after the batch."""
@@ -800,6 +819,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
 
         req_id = req_meta.req_id
         tracked_request = False
+        succeeded = False
+        started_at = time.time()
         try:
             tracked_request = self.is_live_store_job(req_meta)
             if not tracked_request:
@@ -818,6 +839,15 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             remaining = self.finish_store_job(req_meta) if tracked_request else None
             if tracked_request and remaining == 0:
                 self.set_finished_request(req_id)
+                # The request's KV is in the pool now, or failed to get there.
+                # Note how long that took, for the request's timeline.
+                with self.store_timings_lock:
+                    self.store_timings[req_id] = (
+                        self._store_queued_at.pop(req_id, started_at),
+                        started_at,
+                        time.time(),
+                        succeeded is True,
+                    )
             if req_meta.event_id is not None:
                 with self.completed_events_lock:
                     self.completed_events[req_meta.event_id] = 1

@@ -1467,8 +1467,11 @@ class BaseKVPoolWorker(ABC):
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
         if isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
-            if ce := self.kv_send_thread.get_completed_events():
-                return AscendStoreKVConnectorWorkerMetadata(ce)
+            completed = self.kv_send_thread.get_completed_events()
+            # When the store of each request ran, for the request's timeline.
+            timings = self.kv_send_thread.pop_store_timings()
+            if completed or timings:
+                return AscendStoreKVConnectorWorkerMetadata(completed or {}, timings)
         return None
 
 
