@@ -86,6 +86,105 @@ class _Harness:
         self.connector.update_state_after_alloc(request, "blocks", num_external_tokens)
 
 
+class TestStepLines(unittest.TestCase):
+    """The worker's line for each request in a step: what the step did for it."""
+
+    @staticmethod
+    def _pool_reading(harness: _Harness, tokens: int) -> None:
+        harness.connector._side = "prefiller"
+        harness.connector._step = None
+        pool = MagicMock()
+        pool.__class__ = type("AscendStoreConnector", (), {})
+        request = SimpleNamespace(
+            req_id="req-1",
+            load_spec=SimpleNamespace(can_load=True, token_len=0, kvpool_cached_tokens=tokens),
+        )
+        pool.has_connector_metadata.return_value = True
+        pool._get_connector_metadata.return_value = SimpleNamespace(requests=[request])
+        harness.pool = pool
+        harness.connector._connectors = [harness.push, pool]
+
+    @staticmethod
+    def _pushing(harness: _Harness, start: int, count: int, computed: int, before: int) -> None:
+        state = SimpleNamespace(
+            destinations={
+                0: SimpleNamespace(transfer_params={"num_computed_tokens": start, "num_external_tokens": count})
+            },
+            available_layers={"k": (computed, None), "v": (computed, None)},
+            metadata=SimpleNamespace(num_computed_tokens=before),
+        )
+        harness.push.connector_worker = SimpleNamespace(
+            _reqs_send_state={"req-1": state}, _prefilling_request_ids=("req-1",)
+        )
+
+    def _step(self, harness: _Harness) -> list[str]:
+        with (
+            patch.object(time, "perf_counter", side_effect=_clock(0.01)),
+            patch.object(_PARENT, "wait_for_save"),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.start_load_kv(None)
+            harness.connector.wait_for_save()
+        return [line for line in logs.output if "work of request" in line]
+
+    def test_a_prefiller_step_names_the_pool_read_the_forward_and_the_push(self):
+        harness = _Harness()
+        self._pool_reading(harness, 256)
+        self._pushing(harness, start=0, count=8512, computed=8512, before=7936)
+
+        lines = self._step(harness)
+
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(
+            lines[0],
+            r"AscendTimedMultiConnector: work of request req-1 in one step on the prefiller: "
+            r"the KV pool read 256 tokens in 10 ms; "
+            r"the forward took 10 ms, computing tokens 7936 to 8512; "
+            r"waiting for the push of 8512 tokens from token 0 took 10 ms$",
+        )
+
+    def test_a_decoder_step_names_the_pool_read_and_the_forward(self):
+        harness = _Harness()
+        self._pool_reading(harness, 7936)
+        harness.connector._side = "decoder"
+
+        lines = self._step(harness)
+
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(
+            lines[0],
+            r"work of request req-1 in one step on the decoder: the KV pool read 7936 tokens in 10 ms; "
+            r"the forward took 10 ms$",
+        )
+
+    def test_a_step_without_a_pool_read_names_the_push_only(self):
+        harness = _Harness()
+        harness.connector._side = "prefiller"
+        harness.connector._step = None
+        self._pushing(harness, start=0, count=615, computed=615, before=0)
+
+        lines = self._step(harness)
+
+        self.assertRegex(
+            lines[0], r"the KV pool read 0 tokens in 0 ms; the forward took 10 ms, computing tokens 0 to 615;"
+        )
+
+    def test_a_decoder_step_with_nothing_to_read_writes_no_line(self):
+        harness = _Harness()
+        harness.connector._side = "decoder"
+        harness.connector._step = None
+
+        with (
+            patch.object(time, "perf_counter", side_effect=_clock(0.01)),
+            patch.object(_PARENT, "wait_for_save"),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.start_load_kv(None)
+            harness.connector.wait_for_save()
+
+        self.assertEqual([line for line in logs.output if "work of request" in line], [])
+
+
 class TestTimelines(unittest.TestCase):
     """Each request leaves one line with the time it reached each point of its path."""
 
