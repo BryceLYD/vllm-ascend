@@ -25,6 +25,11 @@ so the last point of a prefiller's line is the end of the computing and of
 the pushing together. A worker also says how long a step's
 ``start_load_kv`` and ``wait_for_save`` kept it: the first is how long the
 KV pool child read synchronously, the second how long the push waited.
+A prefiller's line ends with the store of the request into the KV pool,
+which the pool does in a thread of the worker after the request has
+finished: how long after the store was queued the request was in the
+pool, how long the store itself took, and how much of that was spent
+waiting behind the stores of other requests.
 """
 
 from __future__ import annotations
@@ -60,6 +65,10 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 POOL_CONNECTOR_NAMES = ("AscendStoreConnector", "MooncakeConnectorStoreV1")
+# How long a prefiller's line waits for the pool to report the store of its
+# request, in seconds. A store waits at most 60 seconds in Mooncake; one
+# that is not reported by then had nothing to store or is stuck.
+STORE_REPORT_WAIT = 90.0
 PUSH_CONNECTOR_NAME = "MooncakePushConnector"
 # MooncakeConnectorV2 selects pull or push from its extra config; only the
 # push selection fits here. The pull selection leaves the request to the
@@ -261,12 +270,14 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         result = super().request_finished_all_groups(request, block_ids)
         # The decoder's line was logged at its first step. A prefiller's
         # worker hands a step's output back only once the push of that step
-        # is over, so a request that finishes here was pushed as well.
-        timeline = self._timelines.pop(request.request_id, None)
+        # is over, so a request that finishes here was pushed as well. Its
+        # line waits for the pool to say when it stored the request; that
+        # comes with a later step's output (see _note_stores).
+        timeline = self._timelines.get(request.request_id)
         if timeline is not None:
             timeline.mark("finished", time.time())
-            if timeline.side == RequestTimeline.PREFILLER:
-                self._log_timeline(request.request_id, timeline)
+            if timeline.side == RequestTimeline.DECODER:
+                self._timelines.pop(request.request_id, None)
         return result
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> MultiKVConnectorMetadata:
@@ -290,6 +301,31 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
             timeline = self._timelines.get(req_id)
             if timeline is not None:
                 timeline.mark("kv ready", now)
+        self._note_stores(getattr(connector_output, "kv_connector_worker_meta", None))
+
+    def _note_stores(self, worker_meta: Any) -> None:
+        """Put the pool's store times into their requests' lines, and write a prefiller's line once its store is over.
+
+        The pool stores a request after it has finished, in a thread of the
+        worker, and the worker reports when that happened in the metadata of
+        a later step. A prefiller's line therefore waits for that report. A
+        report that does not come (the pool had nothing to store, or its
+        store thread is stuck) is waited for ``STORE_REPORT_WAIT`` seconds,
+        then the line is written and says so.
+        """
+        timings = getattr(worker_meta, "store_timings", None)
+        for req_id, timing in timings.items() if isinstance(timings, dict) else ():
+            timeline = self._timelines.get(req_id)
+            if timeline is not None and timeline.side == RequestTimeline.PREFILLER:
+                timeline.mark_stored(*timing)
+        now = time.time()
+        for req_id, timeline in list(self._timelines.items()):
+            if timeline.side != RequestTimeline.PREFILLER or "finished" not in timeline.points:
+                continue
+            if timeline.stored is None and now - timeline.points["finished"] < STORE_REPORT_WAIT:
+                continue
+            self._log_timeline(req_id, timeline)
+            self._timelines.pop(req_id, None)
 
     def _timeline(self, request: Request) -> RequestTimeline:
         """The request's timeline, started when the scheduler first sees the request here.
@@ -316,6 +352,20 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
     ############################################################
     # Worker side methods
     ############################################################
+
+    def build_connector_worker_meta(self) -> Any:
+        """Pass on to the scheduler what the children's workers report.
+
+        The pool child reports when it stored each request, which the
+        scheduler adds to the request's line.
+        """
+        merged = None
+        for connector in self._connectors:
+            meta = connector.build_connector_worker_meta()
+            if meta is None:
+                continue
+            merged = meta if merged is None else merged.aggregate(meta)
+        return merged
 
     def start_load_kv(self, forward_context, **kwargs: Any) -> None:
         # The push child hands its work to threads of its own, so starting

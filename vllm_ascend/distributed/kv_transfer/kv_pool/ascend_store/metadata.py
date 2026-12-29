@@ -1404,6 +1404,14 @@ class AscendStoreKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     completed_events: dict[int, int] = field(default_factory=dict)
     """key: event_id, value: completed worker count"""
 
+    store_timings: dict[str, tuple[float, float, float, bool]] = field(default_factory=dict)
+    """When the worker stored each request, for the request's timeline.
+
+    key: request id. value: the time the store was queued, the time the
+    store thread started it, the time it was done, and whether it
+    succeeded, as ``time.time()`` values of this node.
+    """
+
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, AscendStoreKVConnectorWorkerMetadata), (
             "aggregate worker metadata must be type of AscendStoreKVConnectorWorkerMetadata"
@@ -1415,4 +1423,14 @@ class AscendStoreKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
                 merged[event_id] = other.completed_events[event_id]
             else:
                 merged[event_id] = merged[event_id] + other.completed_events[event_id]
-        return AscendStoreKVConnectorWorkerMetadata(merged)
+        # A request is in the pool once every TP rank has stored it: keep the
+        # earliest start and the latest end, and a failure on any rank.
+        timings = dict(self.store_timings)
+        for req_id, (queued_at, started_at, done_at, succeeded) in other.store_timings.items():
+            mine = timings.get(req_id)
+            timings[req_id] = (
+                (min(queued_at, mine[0]), min(started_at, mine[1]), max(done_at, mine[2]), succeeded and mine[3])
+                if mine is not None
+                else (queued_at, started_at, done_at, succeeded)
+            )
+        return AscendStoreKVConnectorWorkerMetadata(merged, timings)

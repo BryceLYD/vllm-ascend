@@ -14,6 +14,7 @@ import tests.ut.distributed.mppd._env  # noqa: F401, E502
 from tests.ut.distributed.mppd._env import mock_deps
 from vllm_ascend.distributed.kv_transfer.ascend_mppd_multi_connector import (
     POOL_CONNECTOR_NAMES,
+    STORE_REPORT_WAIT,
     AscendMPPDMultiConnector,
     _children_by_name,
     _first_child,
@@ -595,10 +596,9 @@ class TestTimelines(unittest.TestCase):
         ):
             harness.connector.update_connector_output(self._output())
 
-    def test_prefiller_line_is_logged_when_the_request_ends(self):
+    def _prefiller_request(self, harness: _Harness) -> MagicMock:
         # A prefiller's worker hands a step's output back only once the push
         # of that step is over, so a request that ends was pushed as well.
-        harness = _Harness(pool_tokens=0)
         request = _request(615)
         request.kv_transfer_params = {"do_remote_decode": True}
         with (
@@ -608,18 +608,122 @@ class TestTimelines(unittest.TestCase):
         ):
             harness.lookup(request)
             harness.allocate(request, _Blocks(615, prefix_cached_tokens=0), 0)
+        return request
 
+    def _end_on_prefiller(self, harness: _Harness, request: MagicMock) -> None:
         with (
             patch.object(_PARENT, "request_finished_all_groups", return_value=(False, None)),
-            self.assertLogs("vllm", level="INFO") as logs,
+            self.assertNoLogs("vllm", level="INFO"),
         ):
             harness.connector.request_finished_all_groups(request, ([0, 1],))
+
+    @staticmethod
+    def _store_report(queued_at: float, started_at: float, done_at: float, succeeded: bool = True) -> MagicMock:
+        output = MagicMock()
+        output.finished_recving = None
+        output.finished_sending = None
+        output.kv_connector_worker_meta.store_timings = {"req-1": (queued_at, started_at, done_at, succeeded)}
+        return output
+
+    def test_prefiller_line_waits_for_the_pool_to_report_the_store(self):
+        # The pool stores a request after it has finished, in the worker. The
+        # line is written once the worker has reported when that happened.
+        harness = _Harness(pool_tokens=0)
+        request = self._prefiller_request(harness)
+
+        self._end_on_prefiller(harness, request)
+        self.assertEqual(list(harness.connector._timelines), ["req-1"])
+
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.update_connector_output(
+                self._store_report(queued_at=100.0, started_at=100.5, done_at=103.25)
+            )
 
         lines = [line for line in logs.output if "timings of request req-1 on the prefiller" in line]
         self.assertEqual(len(lines), 1)
         self.assertRegex(lines[0], r"compute and push finished \d+ ms after the allocation; in all \d+ ms")
         self.assertNotIn("sending finished", lines[0])
+        self.assertRegex(
+            lines[0],
+            r"stored into the pool 3250 ms after the store was queued "
+            r"\(the store itself took 2750 ms, 500 ms of it waiting behind other stores\)$",
+        )
         self.assertEqual(harness.connector._timelines, {})
+
+    def test_a_failed_store_is_said_so(self):
+        harness = _Harness(pool_tokens=0)
+        request = self._prefiller_request(harness)
+        self._end_on_prefiller(harness, request)
+
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.update_connector_output(
+                self._store_report(queued_at=100.0, started_at=100.0, done_at=160.0, succeeded=False)
+            )
+
+        lines = [line for line in logs.output if "timings of request req-1 on the prefiller" in line]
+        self.assertRegex(lines[0], r"the store itself took 60000 ms, 0 ms of it waiting behind other stores, failed\)$")
+
+    def test_prefiller_line_without_a_store_report_is_written_after_the_wait(self):
+        # Nothing to store, or a stuck store thread: the line is still
+        # written, and says that the pool did not report the store.
+        harness = _Harness(pool_tokens=0)
+        request = self._prefiller_request(harness)
+        self._end_on_prefiller(harness, request)
+
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            self.assertNoLogs("vllm", level="INFO"),
+        ):
+            harness.connector.update_connector_output(self._output())
+        self.assertEqual(list(harness.connector._timelines), ["req-1"])
+
+        later = time.time() + STORE_REPORT_WAIT + 1
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            patch("vllm_ascend.distributed.kv_transfer.ascend_mppd_multi_connector.time.time", return_value=later),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.update_connector_output(self._output())
+
+        lines = [line for line in logs.output if "timings of request req-1 on the prefiller" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].endswith("stored into the pool not reported"))
+        self.assertEqual(harness.connector._timelines, {})
+
+    def test_the_workers_reports_are_passed_on_and_merged(self):
+        # The pool child's report (when it stored each request) and any other
+        # child's report reach the scheduler as one object.
+        harness = _Harness(pool_tokens=0)
+        pool_report, transfer_report = MagicMock(), MagicMock()
+        pool_report.aggregate = MagicMock(return_value="merged")
+        harness.pool.build_connector_worker_meta = MagicMock(return_value=pool_report)
+        harness.other.build_connector_worker_meta = MagicMock(return_value=None)
+        harness.transfer.build_connector_worker_meta = MagicMock(return_value=transfer_report)
+
+        self.assertEqual(harness.connector.build_connector_worker_meta(), "merged")
+        pool_report.aggregate.assert_called_once_with(transfer_report)
+
+    def test_a_decoder_line_says_nothing_about_a_store(self):
+        harness = _Harness(pool_tokens=256)
+        self._decoder_request(harness)
+        step = MagicMock()
+        step.num_scheduled_tokens = {"req-1": 615}
+
+        with (
+            patch.object(_PARENT, "update_connector_output", create=True),
+            patch.object(_PARENT, "build_connector_meta", return_value="metadata", create=True),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.update_connector_output(self._output(recving={"req-1"}))
+            harness.connector.build_connector_meta(step)
+
+        self.assertNotIn("stored into the pool", logs.output[0])
 
     def test_decoder_timeline_is_dropped_when_the_request_ends(self):
         harness = _Harness(pool_tokens=256)
