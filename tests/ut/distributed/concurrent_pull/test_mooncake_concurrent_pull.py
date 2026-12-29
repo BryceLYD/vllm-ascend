@@ -10,6 +10,7 @@ vLLM and Mooncake are mocked, see ``_env.py``.
 import threading
 import time
 import unittest
+from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -447,6 +448,21 @@ class TestWorkerWaitsForThePrefiller(unittest.TestCase):
 
         worker._start_pull.assert_called_once_with("d-1", meta)
 
+    def test_the_wait_is_logged_when_the_pull_starts(self):
+        worker = _worker()
+        meta = _pending_meta()
+
+        worker._wait_for_prefill("d-1", meta)
+        _, on_ready = worker.kv_recv_thread.add_pending_request.call_args.args
+        worker._start_pull = MagicMock()
+
+        with self.assertLogs("vllm", level="INFO") as logs:
+            on_ready(SimpleNamespace(request_id="d-1", meta=meta, started_at=time.monotonic() - 0.25))
+
+        lines = [line for line in logs.output if "request d-1 waited" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"request d-1 waited 2\d\d ms for the prefiller to finish, pulling 128 tokens")
+
     def test_context_parallel_is_refused(self):
         worker = _worker()
         meta = _pending_meta()
@@ -460,3 +476,68 @@ class TestWorkerWaitsForThePrefiller(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReceivingThreadTimesThePull(unittest.TestCase):
+    @staticmethod
+    def _transfer_thread() -> mc.KVCacheRecvingThread:
+        thread = mc.KVCacheRecvingThread.__new__(mc.KVCacheRecvingThread)
+        thread._is_failed_recv_request = MagicMock(return_value=False)
+        thread._mark_failed_recv_request = MagicMock()
+        thread._transfer_kv_cache_all_groups = MagicMock()
+        thread._mark_request_task_done = MagicMock(return_value=True)
+        thread.pending_reformat = {}
+        thread.pending_reformat_lock = threading.Lock()
+        thread.task_tracker = mc.KVCacheTaskTracker()
+        thread.proc_not_transfer_request = {}
+        thread.proc_not_transfer_request_lock = threading.Lock()
+        thread.request_queue = MagicMock()
+        thread._send_done_signal_to_free_remote_port = MagicMock()
+        thread._send_done_recv_signal = MagicMock()
+        thread.pull_started = {}
+        thread.pull_blocks = defaultdict(int)
+        thread.pull_timing_lock = threading.Lock()
+        return thread
+
+    @staticmethod
+    def _request(request_id: str, all_task_done: bool) -> dict:
+        return {
+            "request_id": request_id,
+            "remote_request_id": "req-1",
+            "local_block_ids": ((1,),),
+            "remote_block_ids": ((2,), (3,)),
+            "all_task_done": all_task_done,
+            "awaiting_kvs": True,
+            "remote_port_send_num": {},
+            "remote_host": "10.0.0.1",
+            "remote_handshake_port": 20001,
+        }
+
+    def test_the_pull_of_a_request_is_timed_from_the_first_transfer_to_the_last(self):
+        thread = self._transfer_thread()
+        thread.task_tracker.reqs_to_process.add("d-1")
+        # 第一笔是这条请求的分片之一，最后一笔才结束整条请求。
+        thread._mark_request_task_done = MagicMock(side_effect=[False, True])
+
+        with self.assertNoLogs("vllm", level="INFO"):
+            thread._handle_request(self._request("d-1", all_task_done=False))
+        with self.assertLogs("vllm", level="INFO") as logs:
+            thread._handle_request(self._request("d-1", all_task_done=True))
+
+        lines = [line for line in logs.output if "pull of request d-1" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"pull of request d-1 moved 4 blocks in \d+ ms$")
+        self.assertNotIn("d-1", thread.pull_started)
+        self.assertNotIn("d-1", thread.pull_blocks)
+
+    def test_a_failed_pull_is_said_so(self):
+        thread = self._transfer_thread()
+        thread._is_failed_recv_request = MagicMock(return_value=True)
+        thread.task_tracker.reqs_to_process.add("d-1")
+
+        with self.assertLogs("vllm", level="INFO") as logs:
+            thread._handle_request(self._request("d-1", all_task_done=True))
+
+        lines = [line for line in logs.output if "pull of request d-1" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"pull of request d-1 moved 2 blocks in \d+ ms \(failed\)$")
