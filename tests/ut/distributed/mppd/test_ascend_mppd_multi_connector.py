@@ -3,6 +3,7 @@
 
 # Standard
 import itertools
+import sys
 import time
 import unittest
 from types import SimpleNamespace
@@ -26,6 +27,8 @@ BLOCK_SIZE = 128
 # The class this connector inherits from, which provides the MultiConnector
 # behavior it falls back to.
 _PARENT = AscendMPPDMultiConnector.__mro__[1]
+# vLLM's wrapper of the children's worker reports, as the mocked core has it.
+_WRAPPER = sys.modules["vllm.distributed.kv_transfer.kv_connector.v1.multi_connector"].MultiKVConnectorWorkerMetadata
 _EMPTY = "empty"
 _METASERVER = "http://10.0.0.1:9000/v1/metaserver"
 
@@ -775,6 +778,50 @@ class TestTimelines(unittest.TestCase):
         lines = [line for line in logs.output if "timings of request req-1 on the prefiller" in line]
         self.assertRegex(lines[0], r"the store itself took 60000 ms, 0 ms of it waiting behind other stores, failed\)$")
 
+    def test_the_workers_reports_are_passed_on_the_way_vllm_expects(self):
+        # vLLM's core takes the children's reports only wrapped in its own
+        # MultiKVConnectorWorkerMetadata, in the children's order, and None
+        # while every child reports nothing. It stopped the prefiller's
+        # engine on the single merged report this used to return.
+        harness = _Harness(pool_tokens=0)
+        pool_report, transfer_report = MagicMock(name="pool report"), MagicMock(name="transfer report")
+        harness.pool.build_connector_worker_meta = MagicMock(return_value=pool_report)
+        harness.transfer.build_connector_worker_meta = MagicMock(return_value=transfer_report)
+        harness.other.build_connector_worker_meta = MagicMock(return_value=None)
+
+        wrapped = harness.connector.build_connector_worker_meta()
+        self.assertIsInstance(wrapped, _WRAPPER)
+        self.assertEqual(tuple(wrapped.metadata), (pool_report, None, transfer_report))
+
+        harness.pool.build_connector_worker_meta = MagicMock(return_value=None)
+        harness.transfer.build_connector_worker_meta = MagicMock(return_value=None)
+        self.assertIsNone(harness.connector.build_connector_worker_meta())
+
+    def test_the_store_times_are_read_from_inside_vllms_wrapper(self):
+        # On the worker's side the pool's report travels inside the wrapper,
+        # and the scheduler reads it there once the core has handed each
+        # child its own report; the wrapper is left on the output.
+        harness = _Harness(pool_tokens=0)
+        request = self._prefiller_request(harness)
+        self._end_on_prefiller(harness, request)
+
+        output = MagicMock()
+        output.finished_recving = None
+        output.finished_sending = None
+        pool_report = MagicMock(name="pool report")
+        pool_report.store_timings = {"req-1": (100.0, 100.5, 103.25, True)}
+        wrapper = _WRAPPER(metadata=(pool_report, None, MagicMock(name="transfer report")))
+        output.kv_connector_worker_meta = wrapper
+
+        with self.assertLogs("vllm", level="INFO") as logs:
+            harness.connector.update_connector_output(output)
+
+        lines = [line for line in logs.output if "timings of request req-1 on the prefiller" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"stored into the pool 3250 ms after the store was queued")
+        self.assertIs(output.kv_connector_worker_meta, wrapper)
+        self.assertEqual(harness.connector._timelines, {})
+
     def test_prefiller_line_without_a_store_report_is_written_after_the_wait(self):
         # Nothing to store, or a stuck store thread: the line is still
         # written, and says that the pool did not report the store.
@@ -801,19 +848,6 @@ class TestTimelines(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertTrue(lines[0].endswith("stored into the pool not reported"))
         self.assertEqual(harness.connector._timelines, {})
-
-    def test_the_workers_reports_are_passed_on_and_merged(self):
-        # The pool child's report (when it stored each request) and any other
-        # child's report reach the scheduler as one object.
-        harness = _Harness(pool_tokens=0)
-        pool_report, transfer_report = MagicMock(), MagicMock()
-        pool_report.aggregate = MagicMock(return_value="merged")
-        harness.pool.build_connector_worker_meta = MagicMock(return_value=pool_report)
-        harness.other.build_connector_worker_meta = MagicMock(return_value=None)
-        harness.transfer.build_connector_worker_meta = MagicMock(return_value=transfer_report)
-
-        self.assertEqual(harness.connector.build_connector_worker_meta(), "merged")
-        pool_report.aggregate.assert_called_once_with(transfer_report)
 
     def test_a_decoder_line_says_nothing_about_a_store(self):
         harness = _Harness(pool_tokens=256)
