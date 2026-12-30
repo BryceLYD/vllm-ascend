@@ -1363,6 +1363,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 key_list[:3],
             )
             load_get_start = time.perf_counter() if self._record_operation_cb is not None else 0.0
+            read_started = time.perf_counter()
             if memory_locations is None:
                 ret = self.m_store.get(key_list, addr_list, size_list)
             else:
@@ -1380,6 +1381,14 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                     time.perf_counter() - load_get_start,
                     len(key_list),
                 )
+            # Only for the log: this request's own read, one line per request.
+            logger.info(
+                "KV pool read of request %s: %d keys in %d ms%s",
+                req_id,
+                len(key_list),
+                round((time.perf_counter() - read_started) * 1000),
+                "" if ret is not None and not any(ret) else ", some keys failed",
+            )
             # A hybrid request must acknowledge a failed import as a unit.
             if (
                 memory_locations is not None

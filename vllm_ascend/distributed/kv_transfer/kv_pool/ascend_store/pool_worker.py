@@ -1688,6 +1688,14 @@ class KVPoolWorker(BaseKVPoolWorker):
                 time.perf_counter() - load_get_start,
                 len(key_list_c),
             )
+            # Only for the log: this request's own read, one line per request.
+            logger.info(
+                "KV pool read of request %s: %d keys in %d ms%s",
+                request.req_id,
+                len(key_list_c),
+                round((time.perf_counter() - load_get_start) * 1000),
+                "" if ret is not None and not any(ret) else ", some keys failed",
+            )
             if (self.backend_name == "memcache" or self.enable_partial_hash_hits) and (
                 ret is None or len(ret) != len(key_list_c) or any(r != 0 for r in ret)
             ):
