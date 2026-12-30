@@ -10,6 +10,7 @@ what ``ascend_multi_connector`` imports.
 import os
 import sys
 import types
+from dataclasses import dataclass
 
 # First Party
 import tests.ut.distributed.ascend_store._mock_deps as mock_deps
@@ -49,11 +50,43 @@ def _prepare_for_mocked_vllm() -> None:
     package.__path__ = [_KV_TRANSFER_DIR]  # type: ignore[attr-defined]
 
     # vLLM's MultiConnector, which AscendMultiConnector extends.
+    @dataclass
+    class MultiKVConnectorWorkerMetadata:
+        """Stands in for the wrapper vLLM's core puts around the children's worker reports."""
+
+        metadata: tuple
+
     class MultiConnector:
-        """Stands in for vLLM's MultiConnector."""
+        """Stands in for vLLM's MultiConnector, with the two worker-report methods as vLLM has them."""
+
+        def build_connector_worker_meta(self):
+            """The children's reports in the children's order; None while every child reports nothing."""
+            metadata_list = None
+            for index, connector in enumerate(self._connectors):
+                report = connector.build_connector_worker_meta()
+                if metadata_list is None and report is not None:
+                    metadata_list = [None] * index
+                if metadata_list is not None:
+                    metadata_list.append(report)
+            return None if metadata_list is None else MultiKVConnectorWorkerMetadata(metadata=tuple(metadata_list))
+
+        def update_connector_output(self, connector_output):
+            """Give each child its own report, then put the wrapper back for whoever reads it next."""
+            wrapper = connector_output.kv_connector_worker_meta
+            assert wrapper is None or isinstance(wrapper, MultiKVConnectorWorkerMetadata), (
+                f"vLLM's core stops the engine on anything but its wrapper: {wrapper!r}"
+            )
+            try:
+                for index, connector in enumerate(self._connectors):
+                    if wrapper is not None:
+                        connector_output.kv_connector_worker_meta = wrapper.metadata[index]
+                    connector.update_connector_output(connector_output)
+            finally:
+                connector_output.kv_connector_worker_meta = wrapper
 
     multi_connector = types.ModuleType("vllm.distributed.kv_transfer.kv_connector.v1.multi_connector")
     multi_connector.MultiConnector = MultiConnector  # type: ignore[attr-defined]
+    multi_connector.MultiKVConnectorWorkerMetadata = MultiKVConnectorWorkerMetadata  # type: ignore[attr-defined]
     sys.modules[multi_connector.__name__] = multi_connector
 
     base = sys.modules["vllm.distributed.kv_transfer.kv_connector.v1.base"]
