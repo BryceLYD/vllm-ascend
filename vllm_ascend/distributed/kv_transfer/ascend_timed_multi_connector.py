@@ -170,11 +170,16 @@ class AscendTimedMultiConnector(AscendMultiConnector):
         store thread is stuck) is waited for ``STORE_REPORT_WAIT`` seconds,
         then the line is written and says so.
         """
-        timings = getattr(worker_meta, "store_timings", None)
-        for req_id, timing in timings.items() if isinstance(timings, dict) else ():
-            timeline = self._timelines.get(req_id)
-            if timeline is not None and timeline.side == RequestTimeline.PREFILLER:
-                timeline.mark_stored(*timing)
+        # vLLM's core wraps the children's reports before it hands them
+        # around, so the pool's report arrives inside that wrapper; on a
+        # core that passes a child's report alone it arrives as it is.
+        wrapped = getattr(worker_meta, "metadata", None)
+        for child in wrapped if isinstance(wrapped, tuple) else (worker_meta,):
+            timings = getattr(child, "store_timings", None)
+            for req_id, timing in timings.items() if isinstance(timings, dict) else ():
+                timeline = self._timelines.get(req_id)
+                if timeline is not None and timeline.side == RequestTimeline.PREFILLER:
+                    timeline.mark_stored(*timing)
         now = time.time()
         for req_id, timeline in list(self._timelines.items()):
             if timeline.side != RequestTimeline.PREFILLER or "finished" not in timeline.points:
@@ -214,14 +219,13 @@ class AscendTimedMultiConnector(AscendMultiConnector):
         """Pass on to the scheduler what the children's workers report.
 
         The pool child reports when it stored each request, which the
-        scheduler adds to the request's line.
+        scheduler adds to the request's line. vLLM's core hands the reports
+        to the children one by one and insists on them wrapped in its
+        MultiKVConnectorWorkerMetadata (it stops the engine on anything
+        else), so the base class builds the wrapper and nothing is merged
+        here.
         """
-        merged = None
-        for connector in self._connectors:
-            meta = connector.build_connector_worker_meta()
-            if meta is None:
-                continue
-            merged = meta if merged is None else merged.aggregate(meta)
+        merged = super().build_connector_worker_meta()
         # A step whose wait_for_save was deferred still gets its line.
         self._flush_step()
         return merged
