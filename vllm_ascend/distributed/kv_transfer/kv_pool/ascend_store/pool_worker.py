@@ -1681,8 +1681,19 @@ class KVPoolWorker(BaseKVPoolWorker):
                 key_list_c[:3],
             )
             load_get_start = time.perf_counter()
+            load_started_at = time.time()
             self._wait_for_block_zeroing_before_get()
             ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            # Only for the log: one line per request. The wall-clock times let
+            # the read be set against the prefiller's push of the same request.
+            logger.info(
+                "KV pool read of request %s: %d keys in %d ms, from %.3f to %.3f on this clock",
+                request.req_id,
+                len(key_list_c),
+                round((time.perf_counter() - load_get_start) * 1000),
+                load_started_at,
+                time.time(),
+            )
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,

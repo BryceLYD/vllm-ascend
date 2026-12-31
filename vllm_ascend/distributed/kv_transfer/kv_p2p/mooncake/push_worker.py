@@ -183,6 +183,10 @@ class LayerTransferBatch:
     remote_metadata: MooncakeTransferMetadataGroups
     requests: tuple[LayerTransferRequest, ...]
     event: Any
+    # Only for the log. The thread that runs the WRITE fills it in: when the
+    # layer was known to be complete on the device, when the WRITE returned,
+    # and how many bytes it carried. A frozen dataclass may hold a dict.
+    timings: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -193,6 +197,9 @@ class RemoteReqInfo:
     sent_tokens: dict[str, int] = field(default_factory=dict)
     pending_layers: set[str] = field(default_factory=set)
     completion: Future | None = None
+    # Only for the log: when the DONE notice to this decoder worker was started
+    # and when the call returned with its acknowledgement, as perf_counter values.
+    done_timing: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -207,6 +214,68 @@ class SendReqInfo:
     consumer_engine_id: str | None = None
     inference_finished: bool = False
     error: str | None = None
+    # Only for the log: one entry per WRITE of this request: the layer, when
+    # it was queued, when its layer was complete on the device, when the WRITE
+    # returned (perf_counter values), the wall-clock times of the first and
+    # last of these, and the size of the WRITE with the requests it carried.
+    layer_timings: list[dict[str, Any]] = field(default_factory=list)
+    # Only for the log: how many of its WRITEs were still in flight when the forward ended.
+    inflight_at_forward_end: int | None = None
+
+
+# How many WRITEs of one request may be in flight at once while the forward
+# runs. A layer computed while the count is at this limit waits for the count
+# to drop; the last layer and the end of the forward submit everything.
+DEFAULT_MAX_INFLIGHT_LAYERS = 16
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    n = len(ordered)
+    if not n:
+        return 0.0
+    return ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2
+
+
+def _percentile(values: list[float], fraction: float) -> float:
+    ordered = sorted(values)
+    if not ordered:
+        return 0.0
+    index = min(len(ordered) - 1, max(0, round(fraction * (len(ordered) - 1))))
+    return ordered[index]
+
+
+def summarize_layer_timings(timings: list[dict[str, Any]]) -> dict[str, Any]:
+    """Of one request's WRITEs, in the order they were queued: how long each
+    waited for its layer to be complete on the device, how long the WRITE
+    itself took (as a whole and by quarters of the layer order), the bytes a
+    layer of this request takes, and the wall-clock span of the WRITEs.
+
+    Each entry has ``queued``, ``complete`` and ``returned`` as perf_counter
+    values, ``queued_wall`` and ``returned_wall`` as time.time() values, and
+    ``nbytes`` shared by ``requests`` requests. Times are in milliseconds.
+    """
+    if not timings:
+        return {}
+    ordered = sorted(timings, key=lambda entry: entry["queued"])
+    waits = [(entry["complete"] - entry["queued"]) * 1000 for entry in ordered]
+    writes = [(entry["returned"] - entry["complete"]) * 1000 for entry in ordered]
+    count = len(ordered)
+    by_quarter = []
+    for quarter in range(4):
+        part = writes[quarter * count // 4 : (quarter + 1) * count // 4]
+        by_quarter.append(_median(part) if part else None)
+    return {
+        "count": count,
+        "event_wait": _median(waits),
+        "write": _median(writes),
+        "write_p90": _percentile(writes, 0.9),
+        "write_max": max(writes),
+        "write_by_quarter": by_quarter,
+        "bytes_per_layer": sum(entry["nbytes"] / entry["requests"] for entry in ordered) / count,
+        "queued_wall_first": ordered[0]["queued_wall"],
+        "returned_wall_last": max(entry["returned_wall"] for entry in ordered),
+    }
 
 
 class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
@@ -240,6 +309,19 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
     def supports_layerwise_buffer_reuse(self) -> bool:
         return bool(self._shared_layer_indices)
 
+    @staticmethod
+    def _get_max_inflight_layers(vllm_config) -> int:
+        assert vllm_config.kv_transfer_config is not None
+        limit = vllm_config.kv_transfer_config.get_from_extra_config("max_inflight_layers", DEFAULT_MAX_INFLIGHT_LAYERS)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError(f"max_inflight_layers must be a positive integer, got {limit!r}")
+        return limit
+
+    @staticmethod
+    def _inflight_writes(state: SendReqInfo) -> int:
+        """How many WRITEs of a request are submitted and not yet over."""
+        return sum(len(destination.pending_layers) for destination in state.destinations.values())
+
     def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor | list[torch.Tensor]"]) -> None:
         super().register_kv_caches(kv_caches)
         if self.kv_transfer_config.is_kv_producer:
@@ -272,6 +354,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 initargs=(self._device,),
                 thread_name_prefix="MooncakePushSending",
             )
+            self._max_inflight_layers = self._get_max_inflight_layers(self.vllm_config)
             return
         self._decode_listener_thread = MooncakeDecodeListenerThread(self)
         try:
@@ -731,9 +814,13 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     batch, local_index, remote_index, pp, worker, spec
                 )
             batch.event.synchronize()
+            batch.timings["event_ready"] = time.perf_counter()
             if src_addrs.size:
                 session = f"{worker.local_ip}:{worker.te_rpc_port}"
                 ret = batch_transfer_sync_write(self.engine, session, src_addrs, dst_addrs, lengths)
+                batch.timings["transfer_done"] = time.perf_counter()
+                batch.timings["returned_wall"] = time.time()
+                batch.timings["nbytes"] = int(lengths.sum())
                 if ret < 0:
                     return f"Mooncake WRITE failed: session={session}, ret={ret}"
         except Exception as exc:
@@ -770,6 +857,22 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     state.error = error
                 else:
                     destination.sent_tokens[batch.layer_name] = req.end_token
+                    timings = batch.timings
+                    if "transfer_done" in timings:
+                        # For the log. One WRITE may carry this layer of several
+                        # requests; each keeps a copy with the count to share the size.
+                        state.layer_timings.append(
+                            {
+                                "layer": batch.layer_name,
+                                "queued": timings["submitted"],
+                                "complete": timings["event_ready"],
+                                "returned": timings["transfer_done"],
+                                "queued_wall": timings["queued_wall"],
+                                "returned_wall": timings["returned_wall"],
+                                "nbytes": timings["nbytes"],
+                                "requests": len(batch.requests),
+                            }
+                        )
         self._pending_sends = pending
         self._sending_futures = {
             engine_id: unfinished
@@ -780,8 +883,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             tuple[str, WorkerRank, str, int],
             tuple[MooncakeTransferMetadataGroups, Any, list[LayerTransferRequest]],
         ] = {}
-        # A free engine flushes every ready layer accumulated while it was busy.
-        # The last layer and the step boundary bypass this submission gate.
+        # While the forward runs, a request keeps at most max_inflight_layers of
+        # its WRITEs in flight, so a slow WRITE holds back only the layers up to
+        # that count and not every layer computed behind it. The last layer and
+        # the end of the forward submit whatever is left.
         request_ids = self._prefilling_request_ids if layer_hook else self._reqs_send_state
         now = time.monotonic() if wait else 0
         for request_id in request_ids:
@@ -792,7 +897,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             if state.error or state.metadata is None:
                 continue
             assert state.consumer_engine_id is not None
-            if not (wait or force) and state.consumer_engine_id in self._sending_futures:
+            if not (wait or force) and self._inflight_writes(state) >= self._max_inflight_layers:
                 continue
             for rank, destination in state.destinations.items():
                 if state.error or destination.completion is not None:
@@ -842,13 +947,22 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 else:
                     state.destinations[rank].pending_layers.remove(layer_name)
             if active:
-                batch = LayerTransferBatch(layer_name, rank, remote, tuple(active), event)
+                batch = LayerTransferBatch(
+                    layer_name,
+                    rank,
+                    remote,
+                    tuple(active),
+                    event,
+                    {"submitted": time.perf_counter(), "queued_wall": time.time()},
+                )
                 assert self._sender_executor is not None
                 future = self._sender_executor.submit(self._execute_layer_transfer, batch)
                 self._pending_sends.append((batch, future))
                 self._sending_futures.setdefault(engine_id, []).append(future)
 
-    def _send_done_after_transfers(self, params: dict[str, Any], error: str | None, transfers: list[Future]) -> bool:
+    def _send_done_after_transfers(
+        self, params: dict[str, Any], error: str | None, transfers: list[Future], record: dict[str, float] | None = None
+    ) -> bool:
         # This task is submitted after all its dependencies. Its Future includes
         # the notification itself, unlike a WRITE Future's add_done_callback.
         for future in transfers:
@@ -857,7 +971,13 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             except Exception as exc:
                 transfer_error = str(exc) or type(exc).__name__
             error = error or transfer_error
-        return self._send_done(params, error)
+        # Only for the log: the notice is timed around the call, so that a
+        # _send_done of the original two-argument signature still serves.
+        started = time.perf_counter()
+        sent = self._send_done(params, error)
+        if record is not None:
+            record["started"], record["acked"] = started, time.perf_counter()
+        return sent
 
     def _send_completions(self) -> None:
         """Queue DONE after a request's complete set of submitted WRITEs."""
@@ -885,8 +1005,13 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 )
                 if state.error or complete:
                     assert self._sender_executor is not None
+                    destination.done_timing = {}
                     destination.completion = self._sender_executor.submit(
-                        self._send_done_after_transfers, destination.transfer_params, state.error, transfers
+                        self._send_done_after_transfers,
+                        destination.transfer_params,
+                        state.error,
+                        transfers,
+                        destination.done_timing,
                     )
 
     def _submit_shared_layer_writes(self, shared_names: list[str]) -> None:
@@ -946,6 +1071,16 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         for state in self._reqs_send_state.values():
             if state.error is None and now - state.start_time > envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT:
                 state.error = "Push transfer timed out"
+        # Only for the log: how many WRITEs were still running when the forward
+        # ended. Those that returned but were not collected yet do not count.
+        for request_id in self._prefilling_request_ids:
+            state = self._reqs_send_state.get(request_id)
+            if state is not None:
+                state.inflight_at_forward_end = sum(
+                    1
+                    for batch, future in self._pending_sends
+                    if not future.done() and any(request.request_id == request_id for request in batch.requests)
+                )
         # End-of-forward fallback for Mamba/auxiliary caches without named hooks.
         event = None
         for request_id in self._prefilling_request_ids:
@@ -985,7 +1120,60 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             for dest in state.destinations.values()
             if dest.completion is not None
         )
+        for request_id in self._prefilling_request_ids:
+            state = self._reqs_send_state.get(request_id)
+            if state is not None:
+                self._log_push_timings(request_id, state)
         self._prefilling_request_ids = ()
+
+    def _log_push_timings(self, request_id: str, state: SendReqInfo) -> None:
+        """Say where the push of a request spent its time in this forward. Only for the log.
+
+        One line per request, written once every WRITE is over and every
+        decoder worker has answered the DONE notice.
+        """
+        summary = summarize_layer_timings(state.layer_timings)
+        destinations = list(state.destinations.values())
+        acknowledged = [
+            (destination.done_timing["acked"] - destination.done_timing["started"]) * 1000
+            for destination in destinations
+            if "started" in destination.done_timing and "acked" in destination.done_timing
+        ]
+        receiving = sum(1 for destination in destinations if destination.required_layers)
+        in_flight = state.inflight_at_forward_end
+        in_flight_text = "an unknown count" if in_flight is None else str(in_flight)
+        if not summary:
+            logger.info(
+                "MooncakePushConnector: push timings of request %s: no layer WRITE was made; "
+                "DONE acknowledged by %d of %d decoder workers",
+                request_id,
+                len(acknowledged),
+                len(destinations),
+            )
+            return
+        logger.info(
+            "MooncakePushConnector: push timings of request %s: %d layer WRITEs, %s in flight when the forward ended; "
+            "waiting for a layer to be complete on the device: median %d ms; "
+            "the WRITE itself: median %d ms, p90 %d ms, max %d ms, by quarter of the layer order %s ms; "
+            "about %d bytes per layer; the WRITEs ran from %.3f to %.3f on this clock; "
+            "DONE to %d decoder workers, %d of which receive this request's KV, "
+            "each notice acknowledged in median %d ms, max %d ms",
+            request_id,
+            summary["count"],
+            in_flight_text,
+            round(summary["event_wait"]),
+            round(summary["write"]),
+            round(summary["write_p90"]),
+            round(summary["write_max"]),
+            " / ".join("-" if quarter is None else f"{quarter:.1f}" for quarter in summary["write_by_quarter"]),
+            round(summary["bytes_per_layer"]),
+            summary["queued_wall_first"],
+            summary["returned_wall_last"],
+            len(destinations),
+            receiving,
+            round(_median(acknowledged)) if acknowledged else -1,
+            round(max(acknowledged)) if acknowledged else -1,
+        )
 
     def maybe_raise_thread_error(self) -> None:
         thread = self._decode_listener_thread

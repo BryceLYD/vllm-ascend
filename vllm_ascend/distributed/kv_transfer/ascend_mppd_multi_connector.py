@@ -551,10 +551,9 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
         """Say how far the push of each prefilling request has got when a forward ends.
 
         The push child sends a layer once it is computed, but it sends nothing
-        before it has the decoder's block addresses, and it holds the layers
-        computed afterwards until the sends in flight are over. A push that is
-        still long for a small prompt is therefore one that did not overlap
-        the forward, and these counts show whether that happened.
+        before it has the decoder's block addresses, and while the forward
+        runs it keeps a limited number of a request's WRITEs in flight. These
+        counts show how much of the push overlapped the forward.
         """
         try:
             worker = self._transfer.connector_worker
@@ -564,9 +563,13 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
                 destinations = list(state.destinations.values())
                 if not destinations:
                     continue
+                # Only the decoder workers that take this request's KV send
+                # layers back; with TP the others never do, and counting them
+                # would read every layer as unsent.
+                receiving = [destination for destination in destinations if destination.required_layers]
                 computed = len(state.available_layers)
-                sent = min(len(destination.sent_tokens) for destination in destinations)
-                flying = max(len(destination.pending_layers) for destination in destinations)
+                sent = min((len(destination.sent_tokens) for destination in receiving), default=0)
+                flying = max((len(destination.pending_layers) for destination in receiving), default=0)
                 known = all(
                     destination.metadata_future is None or destination.metadata_future.done()
                     for destination in destinations
@@ -574,13 +577,16 @@ class AscendMPPDMultiConnector(AscendMultiConnector):
                 logger.info(
                     "AscendMPPDMultiConnector: push progress at the end of the forward: "
                     "request %s has %d layers computed, "
-                    "%d sent, up to %d being sent, at least %d not sent yet; the decoder's block addresses %s",
+                    "%d sent, up to %d being sent, at least %d not sent yet; the decoder's block addresses %s"
+                    " (%d of %d decoder workers take this request's KV)",
                     request_id,
                     computed,
                     sent,
                     flying,
                     max(computed - sent - flying, 0),
                     "are known" if known else "are not known yet",
+                    len(receiving),
+                    len(destinations),
                 )
         except Exception:  # noqa: BLE001
             # The counts are a courtesy of the push child's worker; never let them stop a step.
