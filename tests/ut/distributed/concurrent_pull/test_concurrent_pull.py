@@ -16,7 +16,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.concurrent_pull import (
     ReadyPoller,
     make_not_ready_reply,
     make_query,
+    make_ready_notify,
     make_ready_reply,
+    parse_question,
     parse_ready_reply,
     poll_once,
     pull_is_identified,
@@ -70,7 +72,17 @@ class TestReplies(unittest.TestCase):
         # as it does for its other messages.
         question = msgspec.msgpack.Decoder(type=tuple).decode(make_query("req-1"))
 
-        self.assertEqual(question, (QUERY_READY_MSG, "req-1"))
+        self.assertEqual(question, (QUERY_READY_MSG, "req-1", None))
+
+    def test_the_question_names_where_to_notify(self):
+        question = parse_question(make_query("req-1", "tcp://10.0.0.2:20011"))
+
+        self.assertEqual(question, ("req-1", "tcp://10.0.0.2:20011"))
+
+    def test_a_question_without_an_address_is_read_as_one_to_answer_only(self):
+        question = parse_question(msgspec.msgpack.Encoder().encode((QUERY_READY_MSG, "req-1")))
+
+        self.assertEqual(question, ("req-1", None))
 
     def test_a_ready_reply_carries_the_blocks(self):
         finished, request_id, block_ids, num_prompt_blocks = parse_ready_reply(
@@ -79,6 +91,20 @@ class TestReplies(unittest.TestCase):
 
         self.assertTrue(finished)
         self.assertEqual((request_id, block_ids, num_prompt_blocks), ("req-1", BLOCKS[0], BLOCKS[1]))
+
+    def test_a_notification_carries_what_a_ready_reply_does(self):
+        # The decoder reads it with the same parser it reads answers with.
+        finished, request_id, block_ids, num_prompt_blocks = parse_ready_reply(
+            make_ready_notify("req-1", BLOCKS[0], BLOCKS[1])
+        )
+
+        self.assertTrue(finished)
+        self.assertEqual((request_id, block_ids, num_prompt_blocks), ("req-1", BLOCKS[0], BLOCKS[1]))
+        # A notification is not an answer, so the two are never confused.
+        self.assertNotEqual(
+            make_ready_notify("req-1", BLOCKS[0], BLOCKS[1]),
+            make_ready_reply("req-1", BLOCKS[0], BLOCKS[1]),
+        )
 
     def test_a_not_ready_reply_carries_no_blocks(self):
         finished, request_id, block_ids, num_prompt_blocks = parse_ready_reply(make_not_ready_reply("req-1"))
@@ -142,6 +168,73 @@ class TestReadyPoller(unittest.TestCase):
         poller.pop("d-1")
 
         self.assertEqual(poller.due(now=0.0), [])
+
+    def test_a_pull_is_found_by_the_prefillers_id_when_that_differs(self):
+        # A proxy that names the prefiller's request gives the two sides
+        # different ids; the prefiller's word uses its own.
+        poller = ReadyPoller(poll_interval=0.5)
+        pull = _pull(deadline=10.0)
+        pull.remote_request_id = "p-1"
+        poller.add(pull)
+
+        self.assertIs(poller.pop_by_remote("p-1"), pull)
+        self.assertEqual(len(poller), 0)
+        # Nothing is left behind under either id.
+        self.assertIsNone(poller.pop_by_remote("p-1"))
+        self.assertIsNone(poller.pop("d-1"))
+
+    def test_a_pull_that_left_by_question_is_not_found_by_the_prefillers_id(self):
+        poller = ReadyPoller(poll_interval=0.5)
+        pull = _pull(deadline=10.0)
+        pull.remote_request_id = "p-1"
+        poller.add(pull)
+
+        poller.record(pull, BLOCKS, now=1.0)
+
+        self.assertIsNone(poller.pop_by_remote("p-1"))
+
+    def test_a_pull_that_was_asked_about_is_found_again_by_either_id(self):
+        poller = ReadyPoller(poll_interval=0.5)
+        pull = _pull(deadline=10.0)
+        pull.remote_request_id = "p-1"
+        poller.add(pull)
+        poller.record(pull, None, now=1.0)
+
+        self.assertIs(poller.pop_by_remote("p-1"), pull)
+
+    def test_a_pull_is_due_at_its_deadline_even_before_it_is_asked_again(self):
+        # The last question goes out at the deadline, and its answer counts.
+        poller = ReadyPoller(poll_interval=100.0)
+        pull = _pull(deadline=10.0)
+        poller.add(pull)
+        poller.record(pull, None, now=0.0)
+
+        self.assertEqual(poller.due(now=5.0), [])
+        self.assertEqual(poller.due(now=10.0), [pull])
+        self.assertEqual(poller.record(pull, BLOCKS, now=10.0).finished, BLOCKS)
+
+    def test_the_sleeper_is_woken_for_the_next_question(self):
+        poller = ReadyPoller(poll_interval=0.5)
+        pull = _pull(deadline=10.0)
+        poller.add(pull)
+
+        # The first question goes out at once.
+        self.assertEqual(poller.next_wakeup(now=0.0), 0.0)
+        poller.record(pull, None, now=1.0)
+        self.assertAlmostEqual(poller.next_wakeup(now=1.2), 0.3)
+
+    def test_the_sleeper_is_woken_at_the_deadline_when_that_is_earlier(self):
+        poller = ReadyPoller(poll_interval=100.0)
+        pull = _pull(deadline=10.0)
+        poller.add(pull)
+        poller.record(pull, None, now=0.0)
+
+        self.assertEqual(poller.next_wakeup(now=3.0), 7.0)
+
+    def test_the_sleeper_is_not_woken_with_no_pull_pending(self):
+        poller = ReadyPoller(poll_interval=0.5)
+
+        self.assertIsNone(poller.next_wakeup(now=0.0))
 
 
 class TestPollOnce(unittest.TestCase):

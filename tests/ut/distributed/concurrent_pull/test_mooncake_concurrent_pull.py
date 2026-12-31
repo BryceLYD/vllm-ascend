@@ -10,7 +10,7 @@ vLLM and Mooncake are mocked, see ``_env.py``.
 import threading
 import time
 import unittest
-from collections import defaultdict
+from collections import defaultdict, deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -24,6 +24,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.concurrent_pull import (
     QUERY_READY_MSG,
     PendingPull,
     ReadyPoller,
+    make_query,
+    make_ready_notify,
     make_ready_reply,
     parse_ready_reply,
 )
@@ -34,6 +36,7 @@ INFO = {
     "remote_port": 20001,
 }
 BLOCKS = ([100, 101],), 51
+NOTIFY_ADDR = "tcp://10.0.0.2:20011"
 
 
 class _Blocks:
@@ -240,14 +243,18 @@ def _sending_thread(finished) -> mc.KVCacheSendingThread:
         block_lens=[[128]],
         block_strides=[[128]],
     )
+    thread._notify_sockets = {}
+    thread._notify_sockets_lock = threading.Lock()
+    thread._notify_waiter = MagicMock()
     if finished is not None:
         thread.task_tracker.add_req_to_process("p-1")
         thread.task_tracker.add_finished_pull("p-1", finished)
     return thread
 
 
-def _question(request_id: str) -> list:
-    return [b"decoder", b"", msgspec.msgpack.Encoder().encode((QUERY_READY_MSG, request_id))]
+def _question(request_id: str, notify_addr: str | None = None) -> list:
+    question = (QUERY_READY_MSG, request_id) if notify_addr is None else (QUERY_READY_MSG, request_id, notify_addr)
+    return [b"decoder", b"", msgspec.msgpack.Encoder().encode(question)]
 
 
 class TestSendingThreadAnswersQueries(unittest.TestCase):
@@ -261,15 +268,110 @@ class TestSendingThreadAnswersQueries(unittest.TestCase):
         self.assertEqual(len(sock.sent), 1)
         self.assertEqual(sock.sent[0][:2], (b"decoder", b""))
         self.assertEqual(parse_ready_reply(sock.sent[0][2]), (False, "p-1", None, 0))
+        # Nothing to tell: the decoder left no address.
+        self.assertEqual(thread.task_tracker.waiters, {})
+
+    def test_a_decoder_that_left_an_address_is_told_when_the_request_finishes(self):
+        thread = _sending_thread(None)
+        sock = _FakeRouter([_question("p-1", NOTIFY_ADDR)])
+
+        with self.assertRaises(_Stop):
+            thread.run_busy_loop(sock)
+
+        self.assertEqual(parse_ready_reply(sock.sent[0][2]), (False, "p-1", None, 0))
+        self.assertEqual(thread.task_tracker.waiters, {"p-1": NOTIFY_ADDR})
+        # Nothing has finished, so nothing is told yet.
+        thread._notify_waiter.assert_not_called()
 
     def test_a_finished_request_is_answered_with_its_blocks(self):
         thread = _sending_thread(BLOCKS)
-        sock = _FakeRouter([_question("p-1")])
+        sock = _FakeRouter([_question("p-1", NOTIFY_ADDR)])
 
         with self.assertRaises(_Stop):
             thread.run_busy_loop(sock)
 
         self.assertEqual(parse_ready_reply(sock.sent[0][2]), (True, "p-1", BLOCKS[0], 51))
+        # The answer has the blocks, so there is no address to keep.
+        self.assertEqual(thread.task_tracker.waiters, {})
+
+
+class TestSendingThreadTellsTheWaiter(unittest.TestCase):
+    def test_the_decoder_that_asked_is_told_once_the_request_has_finished(self):
+        thread = _sending_thread(None)
+        thread.task_tracker.add_req_to_process("p-1")
+        with self.assertRaises(_Stop):
+            thread.run_busy_loop(_FakeRouter([_question("p-1", NOTIFY_ADDR)]))
+
+        thread.add_finished_pull("p-1", BLOCKS)
+
+        thread._notify_waiter.assert_called_once_with(NOTIFY_ADDR, "p-1", BLOCKS)
+        # Told once: the address is not kept for a second word.
+        self.assertEqual(thread.task_tracker.waiters, {})
+        self.assertEqual(thread.task_tracker.get_finished_pull("p-1"), BLOCKS)
+
+    def test_a_request_nobody_asked_about_is_not_told(self):
+        thread = _sending_thread(None)
+        thread.task_tracker.add_req_to_process("p-1")
+
+        thread.add_finished_pull("p-1", BLOCKS)
+
+        thread._notify_waiter.assert_not_called()
+
+    def test_a_decoder_that_asked_is_told_after_the_request_finishes(self):
+        # The word may come after the finish, when the question was the slower one.
+        thread = _sending_thread(None)
+        thread.task_tracker.add_req_to_process("p-1")
+        thread.add_finished_pull("p-1", BLOCKS)
+
+        with self.assertRaises(_Stop):
+            thread.run_busy_loop(_FakeRouter([_question("p-1", NOTIFY_ADDR)]))
+
+        # The answer had the blocks, so there is nobody left to tell.
+        self.assertEqual(thread.task_tracker.waiters, {})
+        thread._notify_waiter.assert_not_called()
+
+    def test_an_address_is_dropped_when_the_request_has_nothing_to_pull(self):
+        thread = _sending_thread(None)
+        thread.task_tracker.add_req_to_process("p-1")
+        with self.assertRaises(_Stop):
+            thread.run_busy_loop(_FakeRouter([_question("p-1", NOTIFY_ADDR)]))
+
+        thread.add_finished_pull("p-1", None)
+
+        thread._notify_waiter.assert_not_called()
+        self.assertEqual(thread.task_tracker.waiters, {})
+
+    def test_an_address_is_dropped_with_the_request(self):
+        # Once the decoder has confirmed its pull, a word would find no pull to start.
+        thread = _sending_thread(None)
+        thread.task_tracker.add_req_to_process("p-1")
+        with self.assertRaises(_Stop):
+            thread.run_busy_loop(_FakeRouter([_question("p-1", NOTIFY_ADDR)]))
+
+        thread.task_tracker.update_done_task_count("p-1")
+
+        self.assertEqual(thread.task_tracker.waiters, {})
+
+    def test_a_word_that_cannot_be_sent_is_logged_and_the_socket_is_dropped(self):
+        thread = _sending_thread(None)
+        thread.task_tracker.add_req_to_process("p-1")
+        with self.assertRaises(_Stop):
+            thread.run_busy_loop(_FakeRouter([_question("p-1", NOTIFY_ADDR)]))
+        # This test is about sending the word, so the real sender runs.
+        thread._notify_waiter = mc.KVCacheSendingThread._notify_waiter.__get__(thread)
+        broken = MagicMock()
+        broken.send.side_effect = RuntimeError("no route")
+        thread._notify_sockets[NOTIFY_ADDR] = broken
+
+        with self.assertLogs("vllm", level="WARNING") as logs:
+            thread.add_finished_pull("p-1", BLOCKS)
+
+        # The blocks are kept for the decoder's next question, and the
+        # broken socket is not used again.
+        self.assertEqual(thread.task_tracker.get_finished_pull("p-1"), BLOCKS)
+        self.assertEqual(thread._notify_sockets, {})
+        broken.close.assert_called_once()
+        self.assertTrue(any("p-1" in line and NOTIFY_ADDR in line for line in logs.output))
 
 
 def _recv_thread(answer) -> mc.KVCacheRecvingThread:
@@ -279,6 +381,7 @@ def _recv_thread(answer) -> mc.KVCacheRecvingThread:
     thread.pending_wakeup = threading.Event()
     thread.poll_thread = None
     thread._on_ready = {}
+    thread._notified = deque()
     thread.task_tracker = MagicMock()
     thread._mark_failed_recv_request = MagicMock()
     thread._query_ready = answer
@@ -304,6 +407,77 @@ class TestReceivingThreadWaitsForThePrefiller(unittest.TestCase):
         self.assertIs(started_pull["pull"].meta, meta)
         self.assertEqual(len(thread.ready_poller), 0)
         thread.task_tracker.update_done_task_count.assert_not_called()
+
+    def test_the_prefillers_word_starts_the_pull_with_no_further_question(self):
+        # The first question is answered "not ready"; the prefiller then
+        # sends the blocks to the address the decoder named.
+        meta = SimpleNamespace(remote_block_ids=None, num_prompt_blocks=0)
+        asked = threading.Event()
+        questions: list = []
+        started = threading.Event()
+
+        def not_yet(pull: PendingPull) -> None:
+            questions.append(pull)
+            asked.set()
+            return None
+
+        thread = _recv_thread(not_yet)
+        thread.add_pending_request(_pull(meta, deadline=time.monotonic() + 5), lambda pull: started.set())
+        self.assertTrue(asked.wait(5))
+
+        # The prefiller names the request by its own id, which is not the decoder's.
+        thread._note_notified("req-1", BLOCKS)
+
+        self.assertTrue(started.wait(5))
+        self.assertEqual((meta.remote_block_ids, meta.num_prompt_blocks), BLOCKS)
+        # The word came in place of every question after the first. The
+        # poller would ask again every millisecond without it.
+        time.sleep(0.02)
+        self.assertEqual(len(questions), 1)
+        self.assertEqual(len(thread.ready_poller), 0)
+        self.assertEqual(len(thread._notified), 0)
+
+    def test_a_word_about_a_pull_that_is_not_pending_starts_nothing(self):
+        started = threading.Event()
+        thread = _recv_thread(lambda pull: BLOCKS)
+
+        thread._note_notified("req-1", BLOCKS)
+
+        self.assertEqual(len(thread._notified), 0)
+        self.assertFalse(started.is_set())
+
+    def test_a_word_naming_the_decoders_own_id_finds_no_pull(self):
+        # Only the prefiller's id names the pull: the decoder's id may be
+        # another request's id on the prefiller.
+        meta = SimpleNamespace(remote_block_ids=None, num_prompt_blocks=0)
+        asked = threading.Event()
+        started = threading.Event()
+        thread = _recv_thread(lambda pull: asked.set() or None)
+        thread.add_pending_request(_pull(meta, deadline=time.monotonic() + 5), lambda pull: started.set())
+        self.assertTrue(asked.wait(5))
+
+        thread._note_notified("d-1", BLOCKS)
+
+        self.assertFalse(started.is_set())
+        self.assertEqual(len(thread.ready_poller), 1)
+
+    def test_a_pull_that_starts_from_a_word_and_cannot_begin_is_reported_as_failed(self):
+        meta = SimpleNamespace(remote_block_ids=None, num_prompt_blocks=0)
+        asked = threading.Event()
+        thread = _recv_thread(lambda pull: asked.set() or None)
+        thread.add_pending_request(
+            _pull(meta, deadline=time.monotonic() + 5), MagicMock(side_effect=RuntimeError("no port"))
+        )
+        self.assertTrue(asked.wait(5))
+
+        with self.assertLogs("vllm", level="ERROR"):
+            thread._note_notified("req-1", BLOCKS)
+            failed = threading.Event()
+            thread._mark_failed_recv_request.side_effect = lambda *args: failed.set()
+            self.assertTrue(failed.wait(5))
+
+        thread._mark_failed_recv_request.assert_called_once_with("d-1", ([23, 24],))
+        self.assertEqual(len(thread.ready_poller), 0)
 
     def test_a_pull_is_asked_about_until_the_prefiller_answers(self):
         meta = SimpleNamespace(remote_block_ids=None, num_prompt_blocks=0)
@@ -385,9 +559,28 @@ class TestQueryingThePrefiller(unittest.TestCase):
         thread = self._thread_with_socket(sock)
 
         self.assertEqual(thread._query_ready(pull), BLOCKS)
-        self.assertEqual(sock.sent, [msgspec.msgpack.Encoder().encode((QUERY_READY_MSG, "req-1"))])
+        # A decoder with no address of its own asks to be answered only.
+        self.assertEqual(sock.sent, [make_query("req-1", None)])
         thread._return_remote_socket.assert_called_once_with(sock, "10.0.0.1", 20003)
         self.assertFalse(sock.closed)
+
+    def test_the_question_names_the_decoders_address(self):
+        pull = _pull(None, deadline=0.0)
+        pull.notify_addr = NOTIFY_ADDR
+        sock = _FakeReq(make_ready_reply("req-1", BLOCKS[0], BLOCKS[1]))
+        thread = self._thread_with_socket(sock)
+
+        self.assertEqual(thread._query_ready(pull), BLOCKS)
+
+        self.assertEqual(sock.sent, [make_query("req-1", NOTIFY_ADDR)])
+
+    def test_a_notification_is_read_like_an_answer(self):
+        # The prefiller may finish between the question and its answer.
+        pull = _pull(None, deadline=0.0)
+        sock = _FakeReq(make_ready_notify("req-1", BLOCKS[0], BLOCKS[1]))
+        thread = self._thread_with_socket(sock)
+
+        self.assertEqual(thread._query_ready(pull), BLOCKS)
 
     def test_an_unreachable_prefiller_counts_as_not_ready(self):
         pull = _pull(None, deadline=0.0)
@@ -436,8 +629,10 @@ class TestWorkerWaitsForThePrefiller(unittest.TestCase):
 
         worker.kv_recv_thread.add_pending_request.assert_called_once()
         pull, on_ready = worker.kv_recv_thread.add_pending_request.call_args.args
-        # The worker asks the prefiller rank that serves this request.
+        # The worker asks the prefiller rank that serves this request, and
+        # names where the prefiller can send that it has finished.
         self.assertEqual(pull.handshake_port, 20003)
+        self.assertIs(pull.notify_addr, worker.kv_recv_thread.notify_addr)
         self.assertEqual(pull.local_block_ids, (([23],),))
         self.assertAlmostEqual(pull.deadline - pull.started_at, 50.0, places=2)
         self.assertIs(pull.meta, meta)

@@ -64,14 +64,16 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.concurrent_pull import (
     DEFAULT_WAIT_PREFILL_TIMEOUT,
+    FALLBACK_POLL_INTERVAL,
     QUERY_READY_MSG,
-    WAIT_PREFILL_POLL_INTERVAL,
     FinishedPull,
     PendingPull,
     ReadyPoller,
     make_not_ready_reply,
     make_query,
+    make_ready_notify,
     make_ready_reply,
+    parse_question,
     parse_ready_reply,
     pull_is_identified,
 )
@@ -209,22 +211,46 @@ class KVCacheTaskTracker:
         # wait for the decoder's done signal. A decoder that pulls a request
         # before it has finished asks about them.
         self.finished_pulls: dict[str, FinishedPull] = {}
+        # Prefiller only. For a request a decoder has asked about before it
+        # finished, the address at which that decoder takes the notification
+        # that it has finished. A request is in here only while it is still
+        # running and the decoder's question has come in.
+        self.waiters: dict[str, str] = {}
 
     def add_req_to_process(self, request_id: str):
         self.reqs_to_process.add(request_id)
 
-    def add_finished_pull(self, request_id: str, finished: FinishedPull | None) -> None:
+    def add_waiter(self, request_id: str, notify_addr: str) -> bool:
+        """Note where to tell the decoder that a still running request has finished.
+
+        Returns whether the request is still running. Once it has finished
+        the decoder is told its blocks in the answer to its question instead,
+        so nothing is noted then.
+        """
+        with self.done_task_lock:
+            if request_id in self.finished_pulls:
+                return False
+            self.waiters[request_id] = notify_addr
+            return True
+
+    def add_finished_pull(self, request_id: str, finished: FinishedPull | None) -> str | None:
         """Remember the blocks of a request that has finished on the prefiller.
 
         Only kept while the request waits for the decoder's done signal. A
         decoder that is told about the blocks can therefore be sure that its
         done signal will be accepted.
+
+        Returns the address of a decoder that asked about the request before
+        it had finished and has to be told now, or None.
         """
-        if finished is None:
-            return
         with self.done_task_lock:
+            waiter = self.waiters.pop(request_id, None)
+            if finished is None:
+                return None
             if request_id in self.reqs_to_process:
                 self.finished_pulls[request_id] = finished
+                return waiter
+        return None
 
     def get_finished_pull(self, request_id: str) -> FinishedPull | None:
         with self.done_task_lock:
@@ -234,6 +260,7 @@ class KVCacheTaskTracker:
         with self.done_task_lock:
             self.finished_requests.add(request_id)
             self.reqs_to_process.discard(request_id)
+            self.waiters.pop(request_id, None)
 
     def update_done_task_count(self, request_id: str, *, report_completion: bool = True):
         with self.done_task_lock:
@@ -242,12 +269,14 @@ class KVCacheTaskTracker:
                 self.reqs_to_process.discard(request_id)
                 self.delayed_free_requests.pop(request_id, None)
                 self.finished_pulls.pop(request_id, None)
+                self.waiters.pop(request_id, None)
                 return
             if request_id in self.reqs_to_process:
                 self.finished_requests.add(request_id)
                 self.reqs_to_process.discard(request_id)
                 self.delayed_free_requests.pop(request_id, None)
                 self.finished_pulls.pop(request_id, None)
+                self.waiters.pop(request_id, None)
             else:
                 logger.warning(
                     "MooncakeConnector finish req not in reqs to process. "
@@ -288,6 +317,7 @@ class KVCacheTaskTracker:
                 self.delayed_free_requests.popitem(last=False)
                 self.reqs_to_process.discard(request_id)
                 self.finished_pulls.pop(request_id, None)
+                self.waiters.pop(request_id, None)
                 expired_requests.add(request_id)
                 logger.error(
                     "Force freed expired request: %s. "
@@ -332,6 +362,10 @@ class KVCacheSendingThread(threading.Thread):
         self.port_send_num: dict[str, int] = {}
 
         self.task_tracker = KVCacheTaskTracker()
+        # Prefiller only. A push socket to each decoder address that waits
+        # for a notification, kept for the next request.
+        self._notify_sockets: dict[str, zmq.Socket] = {}  # type: ignore
+        self._notify_sockets_lock = threading.Lock()
 
     def get_and_clear_finished_requests(self) -> set[str]:
         """
@@ -348,7 +382,42 @@ class KVCacheSendingThread(threading.Thread):
         return self.task_tracker.add_delayed_request(request_id, delay_start_time)
 
     def add_finished_pull(self, request_id: str, finished: FinishedPull | None) -> None:
-        return self.task_tracker.add_finished_pull(request_id, finished)
+        waiter = self.task_tracker.add_finished_pull(request_id, finished)
+        if waiter is not None and finished is not None:
+            self._notify_waiter(waiter, request_id, finished)
+
+    def _notify_waiter(self, notify_addr: str, request_id: str, finished: FinishedPull) -> None:
+        """Tell a decoder that asked about a running request that it has finished.
+
+        Sent from the worker's thread, so it only queues the message. A
+        decoder that gets no notification asks again, so a failure here
+        costs a delay and not the request.
+        """
+        try:
+            sock = self._get_notify_socket(notify_addr)
+            sock.send(make_ready_notify(request_id, finished[0], finished[1]))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "Could not tell %s that request %s has finished. The decoder asks again. error=%s",
+                notify_addr,
+                request_id,
+                e,
+            )
+            with self._notify_sockets_lock:
+                broken = self._notify_sockets.pop(notify_addr, None)
+            if broken is not None:
+                broken.close()
+
+    def _get_notify_socket(self, notify_addr: str) -> zmq.Socket:  # type: ignore
+        """A push socket connected to a decoder's notification address."""
+        with self._notify_sockets_lock:
+            sock = self._notify_sockets.get(notify_addr)
+            if sock is None:
+                sock = make_zmq_socket(ctx=zmq.Context.instance(), path=notify_addr, socket_type=zmq.PUSH, bind=False)  # type: ignore
+                # Keep the message in the socket until it is on the wire.
+                sock.setsockopt(zmq.LINGER, 1000)  # type: ignore
+                self._notify_sockets[notify_addr] = sock
+            return sock
 
     def run(self):
         """Run the thread to handle KV cache transfer requests."""
@@ -423,11 +492,14 @@ class KVCacheSendingThread(threading.Thread):
                     sock.send_multipart((identity, b"", encoded_data))
                 elif msg[0] == QUERY_READY_MSG:
                     # A decoder that received its request before this one
-                    # finished asks whether the blocks are ready. It keeps
-                    # asking until they are, then pulls them.
-                    request_id = msg[1]
+                    # finished asks whether the blocks are ready. Once they
+                    # are, the answer has them. Until then the decoder's
+                    # address is kept, so it can be told when they are.
+                    request_id, notify_addr = parse_question(payload[0])
                     finished = self.task_tracker.get_finished_pull(request_id)
                     if finished is None:
+                        if notify_addr is not None:
+                            self.task_tracker.add_waiter(request_id, notify_addr)
                         reply = make_not_ready_reply(request_id)
                     else:
                         reply = make_ready_reply(request_id, finished[0], finished[1])
@@ -460,7 +532,7 @@ class KVCacheSendingThread(threading.Thread):
                 else:
                     logger.error(
                         "Connection listener received unexpected message type. "
-                        "Expected: GET_META_MSG or DONE_RECVING_MSG. "
+                        "Expected: GET_META_MSG, QUERY_READY_MSG or DONE_RECVING_MSG. "
                         "Actual: %s. "
                         "Full message: %s. "
                         "Check: Verify message protocol implementation.",
@@ -500,6 +572,7 @@ class KVCacheRecvingThread(threading.Thread):
         kv_group2layeridx: dict[int, tuple[dict[str, Any], list[int]]] | None = None,
         block_size_scale: list[list[int]] | None = None,
         use_request_level_recv_errors: bool = False,
+        side_channel_host: str | None = None,
     ):
         super().__init__(daemon=True, name="KVCacheRecvingThread")
         self.tp_rank = tp_rank
@@ -508,6 +581,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.local_engine_id = local_engine_id
         self.local_handshake_port = local_handshake_port
         self.side_channel_port = side_channel_port
+        self.side_channel_host = side_channel_host
         self.engine = engine
         if ready_event is None:
             ready_event = threading.Event()
@@ -581,9 +655,18 @@ class KVCacheRecvingThread(threading.Thread):
         )
         self.timeout = 1.0  # seconds
 
-        # Pulls that wait for the prefiller to finish the request. They are
-        # asked about from a thread of their own.
-        self.ready_poller = ReadyPoller(WAIT_PREFILL_POLL_INTERVAL)
+        # Pulls that wait for the prefiller to finish the request. The
+        # prefiller tells this thread at ``notify_addr`` when one has; a
+        # thread of their own stands in for a notification not come.
+        # A decoder takes no notifications without a host, and asks until
+        # the request has finished.
+        self.notify_addr = make_zmq_path("tcp", side_channel_host, local_handshake_port) if side_channel_host else None
+        self.notify_sock: zmq.Socket | None = None  # type: ignore
+        self.notify_thread: threading.Thread | None = None
+        self.ready_poller = ReadyPoller(FALLBACK_POLL_INTERVAL)
+        # The notifications that came in, as the pulls they belong to. The
+        # polling thread starts those pulls.
+        self._notified: deque[tuple[PendingPull, FinishedPull, Callable[[PendingPull], None]]] = deque()
         self.pending_lock = threading.Lock()
         self.pending_wakeup = threading.Event()
         self.poll_thread: threading.Thread | None = None
@@ -722,8 +805,10 @@ class KVCacheRecvingThread(threading.Thread):
     def add_pending_request(self, pull: PendingPull, on_ready: Callable[[PendingPull], None]) -> None:
         """Pull a request once the prefiller has finished it.
 
-        The prefiller is asked from a thread of its own, so that a request
-        waiting for a long prefill does not hold up the pulls behind it.
+        The prefiller is told where to say so. A thread of this connector
+        starts the pull then, and asks the prefiller itself should the word
+        not come, so that a request waiting for a long prefill does not hold
+        up the pulls behind it.
         """
         with self.pending_lock:
             self.ready_poller.add(pull)
@@ -736,40 +821,93 @@ class KVCacheRecvingThread(threading.Thread):
         self.pending_wakeup.set()
 
     def _poll_pending_pulls(self) -> None:
-        """Ask the prefiller about the pending pulls until each is ready or has waited too long."""
+        """Start each pending pull once the prefiller says the request has finished.
+
+        The prefiller's word comes through ``_note_notified`` and wakes this
+        thread. A pull that has not been told in ``FALLBACK_POLL_INTERVAL``
+        seconds is asked instead, so that a notification that did not arrive
+        costs a delay and not the request. With no pull pending this thread
+        sleeps until one is registered.
+        """
         while True:
-            self.pending_wakeup.wait(timeout=WAIT_PREFILL_POLL_INTERVAL)
-            self.pending_wakeup.clear()
-            now = time.monotonic()
             with self.pending_lock:
-                due = self.ready_poller.due(now)
+                timeout = self.ready_poller.next_wakeup(time.monotonic())
+            self.pending_wakeup.wait(timeout=timeout)
+            self.pending_wakeup.clear()
+            while True:
+                with self.pending_lock:
+                    told = self._notified.popleft() if self._notified else None
+                if told is None:
+                    break
+                pull, finished, on_ready = told
+                self._pull_ready(pull, finished, on_ready)
+            with self.pending_lock:
+                due = self.ready_poller.due(time.monotonic())
             for pull in due:
                 # The query waits for the prefiller's answer. It is made
                 # outside the lock so that new pulls can be registered meanwhile.
                 finished = self._query_ready(pull)
                 with self.pending_lock:
-                    result = self.ready_poller.record(pull, finished, now)
+                    result = self.ready_poller.record(pull, finished, time.monotonic())
                     on_ready = self._on_ready.pop(pull.request_id, None) if result is not None else None
                 if result is None:
                     continue
                 if result.finished is None:
                     self._fail_pending_pull(result.pull)
                     continue
-                pull.meta.remote_block_ids = result.finished[0]
-                pull.meta.num_prompt_blocks = result.finished[1]
-                if on_ready is not None:
-                    try:
-                        on_ready(result.pull)
-                    except Exception as e:
-                        # Do not let one request end the thread that watches
-                        # the others. Its blocks are reported as failed to load.
-                        logger.exception(
-                            "Could not start the pull of request %s. remote_request_id=%s, error=%s",
-                            result.pull.request_id,
-                            result.pull.remote_request_id,
-                            e,
-                        )
-                        self._fail_pending_pull(result.pull)
+                self._pull_ready(result.pull, result.finished, on_ready)
+
+    def _pull_ready(
+        self,
+        pull: PendingPull,
+        finished: FinishedPull,
+        on_ready: Callable[[PendingPull], None] | None,
+    ) -> None:
+        """Start the pull of a request the prefiller has finished, with the blocks it named."""
+        pull.meta.remote_block_ids = finished[0]
+        pull.meta.num_prompt_blocks = finished[1]
+        if on_ready is None:
+            # Another path has started this pull, or nothing waits to.
+            return
+        try:
+            on_ready(pull)
+        except Exception as e:
+            # Do not let one request end the thread that watches the others.
+            # Its blocks are reported as failed to load.
+            logger.exception(
+                "Could not start the pull of request %s. remote_request_id=%s, error=%s",
+                pull.request_id,
+                pull.remote_request_id,
+                e,
+            )
+            self._fail_pending_pull(pull)
+
+    def _note_notified(self, remote_request_id: str, finished: FinishedPull) -> None:
+        """Take the prefiller's word that a request has finished.
+
+        The prefiller names the request by its own id. The pull leaves the
+        table and is started by the polling thread, which is woken for it.
+        A word about a pull that is no longer pending, because it was started
+        by a question or has been given up, is nothing to do.
+        """
+        with self.pending_lock:
+            pull = self.ready_poller.pop_by_remote(remote_request_id)
+            if pull is None:
+                return
+            self._notified.append((pull, finished, self._on_ready.pop(pull.request_id, None)))
+        self.pending_wakeup.set()
+
+    def _listen_for_notifications(self, sock: zmq.Socket) -> None:  # type: ignore
+        """Take the prefillers' words that requests have finished, as they come."""
+        while True:
+            try:
+                finished, request_id, block_ids, num_prompt_blocks = parse_ready_reply(sock.recv())
+                if finished and block_ids is not None:
+                    self._note_notified(request_id, (block_ids, num_prompt_blocks))
+                else:
+                    logger.error("Unexpected notification from a prefiller about request %s", request_id)
+            except Exception as e:  # noqa: BLE001
+                logger.error("Error taking a prefiller's notification. error=%s", e)
 
     def _query_ready(self, pull: PendingPull) -> FinishedPull | None:
         """Ask the prefiller whether a request has finished.
@@ -780,7 +918,7 @@ class KVCacheRecvingThread(threading.Thread):
         sock: zmq.Socket | None = None  # type: ignore
         try:
             sock = self._get_remote_socket(pull.remote_host, pull.handshake_port)
-            ensure_zmq_send(sock, make_query(pull.remote_request_id), label, max_retries=1)
+            ensure_zmq_send(sock, make_query(pull.remote_request_id, pull.notify_addr), label, max_retries=1)
             finished, _, block_ids, num_prompt_blocks = parse_ready_reply(ensure_zmq_recv(sock, label, max_retries=1))
             if finished and block_ids is not None:
                 return block_ids, num_prompt_blocks
@@ -813,6 +951,19 @@ class KVCacheRecvingThread(threading.Thread):
 
     def run(self):
         """Run the thread to handle KV cache transfer requests."""
+        if self.notify_addr is not None:
+            # Open the port before the worker is told that this thread is
+            # ready: a prefiller's word may come at any time once it is.
+            self.notify_sock = make_zmq_socket(  # type: ignore
+                ctx=zmq.Context.instance(), path=self.notify_addr, socket_type=zmq.PULL, bind=True
+            )
+            self.notify_thread = threading.Thread(
+                target=self._listen_for_notifications,
+                args=(self.notify_sock,),
+                name="KVCacheNotifyListener",
+                daemon=True,
+            )
+            self.notify_thread.start()
         self.ready_event.set()
         while True:
             try:
@@ -3003,9 +3154,10 @@ class MooncakeConnectorWorker:
                 self.vllm_config,
                 self.kv_caches,
                 self._prefill_pp_layer_partition,
-                self.kv_group2layeridx,
-                self.block_size_scale,
+                kv_group2layeridx=self.kv_group2layeridx,
+                block_size_scale=self.block_size_scale,
                 use_request_level_recv_errors=self._use_request_level_recv_errors,
+                side_channel_host=self.side_channel_host,
             )
             self.kv_recv_thread.wait_prefill_timeout = float(
                 self.vllm_config.kv_transfer_config.get_from_extra_config(
@@ -4419,6 +4571,7 @@ class MooncakeConnectorWorker:
             local_block_ids=tuple(meta.local_block_ids) or ((),),
             started_at=now,
             deadline=now + self.kv_recv_thread.wait_prefill_timeout,
+            notify_addr=self.kv_recv_thread.notify_addr,
             meta=meta,
         )
         logger.info(
