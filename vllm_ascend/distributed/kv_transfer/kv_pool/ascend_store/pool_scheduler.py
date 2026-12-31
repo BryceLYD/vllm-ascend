@@ -636,11 +636,15 @@ class BaseKVPoolScheduler(ABC):
             block_sizes=self.grouped_block_size,
         )
         self._request_trackers[request_id] = request_tracker
+        # This meta only starts the load: the Core has not scheduled the
+        # request yet, so it has no block table in the scheduler's block
+        # state, and a save job here would be rejected there. Whatever the
+        # request computes is offered for saving when the Core schedules it.
         return ReqMeta.from_request_tracker(
             request_tracker,
             self.cache_transfer_granularity,
             load_spec=load_spec,
-            skip_save=None,
+            skip_save=True,
             block_hashes=request.block_hashes,
             discard_partial_chunks=self._discard_partial_chunks,
             original_block_size=self.original_block_size,
