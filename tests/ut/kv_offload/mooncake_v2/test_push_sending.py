@@ -1156,7 +1156,7 @@ def test_metadata_wait_crossing_deadline_does_not_start_write(worker, monkeypatc
 
 @pytest.mark.parametrize("worker", ["three_layers"], indirect=True)
 @pytest.mark.parametrize("failure", [None, "negative"])
-def test_busy_engine_defers_middle_layer_but_last_layer_submits(worker, monkeypatch, failure):
+def test_a_write_in_flight_no_longer_holds_back_the_layers_behind_it(worker, monkeypatch, failure):
     monkeypatch.setattr(worker, "_get_remote_metadata", lambda params: multi_cache_remote(worker))
     entered, release, last_written = threading.Event(), threading.Event(), threading.Event()
 
@@ -1182,10 +1182,14 @@ def test_busy_engine_defers_middle_layer_but_last_layer_submits(worker, monkeypa
         worker.save_kv_layer(first)
         assert entered.wait(3)
         worker.save_kv_layer(middle)
-        assert [batch.layer_name for batch, _ in worker._pending_sends] == [first]
+        # The first WRITE is still blocked; the middle layer goes out all the same.
+        assert [batch.layer_name for batch, _ in worker._pending_sends] == [first, middle]
         worker.save_kv_layer(last)
         assert last_written.wait(3)
-        assert {batch.layer_name for batch, _ in worker._pending_sends} == {first, middle, last}
+        # Every layer was written while the first WRITE was still blocked.
+        assert worker.engine.batch_transfer_sync_write.call_count == 3
+        written = {call.args[1][0] for call in worker.engine.batch_transfer_sync_write.call_args_list}
+        assert written == {1032, 2096, 3032}
         assert destination.completion is not None
         assert not destination.completion.done()
         worker._send_done.assert_not_called()
@@ -1204,7 +1208,113 @@ def test_busy_engine_defers_middle_layer_but_last_layer_submits(worker, monkeypa
 
 
 @pytest.mark.parametrize("worker", ["three_layers"], indirect=True)
-def test_busy_engine_does_not_block_another_engine(worker, monkeypatch):
+def test_writes_in_flight_are_capped_while_the_forward_runs(worker, monkeypatch):
+    monkeypatch.setattr(worker, "_get_remote_metadata", lambda params: multi_cache_remote(worker))
+    monkeypatch.setattr(worker, "_max_inflight_layers", 1)
+    entered, release, last_written = threading.Event(), threading.Event(), threading.Event()
+
+    def write(session, src, dst, lengths):
+        if src[0] == 1032:
+            entered.set()
+            assert release.wait(3)
+        if src[0] == 3032:
+            last_written.set()
+        return 0
+
+    worker.engine.batch_transfer_sync_write.side_effect = write
+    message = dict(destination_message(), block_ids=[[20, 21], [10, 11]])
+    meta = MooncakeConnectorMetadata()
+    meta.add_new_push_send_req("p-request", ([1, 2], [3, 4]), 8, 0, 8, target_params(message))
+    worker.start_load_kv(meta)
+    worker._reqs_send_state["d-request"].destinations[(0, 0, 0)].metadata_future.result(timeout=3)
+    first, middle, last = worker.transfer_metadata.layer_names
+    try:
+        worker.save_kv_layer(first)
+        assert entered.wait(3)
+        worker.save_kv_layer(middle)
+        # One WRITE in flight is the limit: the middle layer waits for it.
+        assert [batch.layer_name for batch, _ in worker._pending_sends] == [first]
+        worker.save_kv_layer(last)
+        # The last layer is submitted whatever is in flight, and it takes the
+        # layers held back with it: the middle layer goes out at the same time.
+        assert last_written.wait(3)
+        assert worker.engine.batch_transfer_sync_write.call_count == 3
+    finally:
+        release.set()
+    worker.wait_for_save()
+    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    worker._send_done.assert_called_once()
+
+
+@pytest.mark.parametrize("worker", ["three_layers"], indirect=True)
+def test_the_push_timings_line_says_where_the_time_went(worker, monkeypatch, caplog):
+    import concurrent.futures
+    import logging
+
+    monkeypatch.setattr(worker, "_get_remote_metadata", lambda params: multi_cache_remote(worker))
+    message = dict(destination_message(), block_ids=[[20, 21], [10, 11]])
+    meta = MooncakeConnectorMetadata()
+    meta.add_new_push_send_req("p-request", ([1, 2], [3, 4]), 8, 0, 8, target_params(message))
+    worker.start_load_kv(meta)
+    worker._reqs_send_state["d-request"].destinations[(0, 0, 0)].metadata_future.result(timeout=3)
+    with caplog.at_level(logging.INFO, logger="vllm"):
+        for name in worker.transfer_metadata.layer_names:
+            worker.save_kv_layer(name)
+        # Let the three WRITEs return before the forward ends, so that none is
+        # in flight at that point.
+        concurrent.futures.wait([future for _, future in worker._pending_sends], timeout=3)
+        worker.wait_for_save()
+    lines = [
+        record.getMessage() for record in caplog.records if "push timings of request d-request" in record.getMessage()
+    ]
+    assert len(lines) == 1
+    line = lines[0]
+    assert "3 layer WRITEs" in line
+    # Nothing was in flight any more by the end of the forward: the WRITEs of
+    # the three layers had all returned. The DONE was not acknowledged through
+    # a real socket here, so its time is not known.
+    assert "0 in flight when the forward ended" in line
+    assert "the WRITE itself: median" in line
+    assert "by quarter of the layer order" in line
+    assert "on this clock" in line
+    assert "DONE to 1 decoder workers, 1 of which receive this request's KV" in line
+    state = worker._reqs_send_state.get("d-request")
+    # The request has been reported as sent, so its record is gone; the line is what remains.
+    assert state is None or len(state.layer_timings) == 3
+
+
+def test_summarize_layer_timings_splits_the_write_time_by_layer_order():
+    base = 100.0
+    timings = []
+    # Four quarters of four layers: the WRITE takes 1, 2, 3 and 4 ms in them.
+    for index in range(16):
+        queued = base + index
+        timings.append(
+            {
+                "layer": f"layer{index}",
+                "queued": queued,
+                "complete": queued + 0.001,  # 1 ms waiting for the layer
+                "returned": queued + 0.001 + (index // 4 + 1) / 1000,
+                "queued_wall": 1000.0 + index,
+                "returned_wall": 1000.0 + index + 0.01,
+                "nbytes": 640 * 2,
+                "requests": 2,
+            }
+        )
+    summary = push_worker.summarize_layer_timings(timings)
+    assert summary["count"] == 16
+    assert summary["event_wait"] == pytest.approx(1.0)
+    assert summary["write"] == pytest.approx(2.5)
+    assert summary["write_max"] == pytest.approx(4.0)
+    assert summary["write_by_quarter"] == pytest.approx([1.0, 2.0, 3.0, 4.0])
+    assert summary["bytes_per_layer"] == 640
+    assert summary["queued_wall_first"] == 1000.0
+    assert summary["returned_wall_last"] == pytest.approx(1015.01)
+    assert push_worker.summarize_layer_timings([]) == {}
+
+
+@pytest.mark.parametrize("worker", ["three_layers"], indirect=True)
+def test_a_busy_engine_blocks_neither_another_engine_nor_its_own_later_layers(worker, monkeypatch):
     monkeypatch.setattr(
         worker,
         "_get_remote_metadata",
@@ -1236,8 +1346,10 @@ def test_busy_engine_does_not_block_another_engine(worker, monkeypatch):
         worker.save_kv_layer(middle)
         for future in worker._sending_futures["other"]:
             future.result(timeout=3)
+        # The other engine's middle layer went out, and so did this request's
+        # own middle layer, although its first WRITE is still blocked.
         assert any(call.args[1] == [2224, 2256] for call in worker.engine.batch_transfer_sync_write.call_args_list)
-        assert not any(call.args[1] == [2096, 2128] for call in worker.engine.batch_transfer_sync_write.call_args_list)
+        assert any(call.args[1] == [2096, 2128] for call in worker.engine.batch_transfer_sync_write.call_args_list)
     finally:
         release.set()
     worker.wait_for_save()

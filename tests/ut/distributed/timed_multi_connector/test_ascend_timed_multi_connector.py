@@ -494,7 +494,12 @@ class TestPushProgress(unittest.TestCase):
         state = SimpleNamespace(
             available_layers={f"layer.{index}": (615, None) for index in range(4)},
             destinations={
-                (0, 0, 0): SimpleNamespace(sent_tokens={"layer.0": 615}, pending_layers=set(), metadata_future=None)
+                (0, 0, 0): SimpleNamespace(
+                    sent_tokens={"layer.0": 615},
+                    pending_layers=set(),
+                    metadata_future=None,
+                    required_layers={f"layer.{index}" for index in range(4)},
+                )
             },
         )
         harness.push.connector_worker = SimpleNamespace(
@@ -512,7 +517,42 @@ class TestPushProgress(unittest.TestCase):
         self.assertRegex(
             lines[0],
             r"request req-1 has 4 layers computed, 1 sent, up to 0 being sent, at least 3 not sent yet; "
-            r"the decoder's block addresses are known",
+            r"the decoder's block addresses are known \(1 of 1 decoder workers take this request's KV\)",
+        )
+
+    def test_push_progress_counts_only_the_workers_that_take_the_kv(self):
+        # With TP 8 each of a request's destinations is one decoder worker, and
+        # only the one of the same rank takes its KV. The others never send a
+        # layer back; counting them read every layer as not sent.
+        harness = _Harness()
+        layers = {f"layer.{index}" for index in range(4)}
+        taking = SimpleNamespace(
+            sent_tokens={layer: 615 for layer in layers},
+            pending_layers=set(),
+            metadata_future=None,
+            required_layers=set(layers),
+        )
+        passing = SimpleNamespace(sent_tokens={}, pending_layers=set(), metadata_future=None, required_layers=set())
+        state = SimpleNamespace(
+            available_layers={layer: (615, None) for layer in layers},
+            destinations={(0, 0, 0): taking, **{(0, 0, rank): passing for rank in range(1, 8)}},
+        )
+        harness.push.connector_worker = SimpleNamespace(
+            _reqs_send_state={"req-1": state}, _prefilling_request_ids=("req-1",)
+        )
+
+        with (
+            patch.object(_PARENT, "wait_for_save"),
+            self.assertLogs("vllm", level="INFO") as logs,
+        ):
+            harness.connector.wait_for_save()
+
+        lines = [line for line in logs.output if "push progress" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(
+            lines[0],
+            r"request req-1 has 4 layers computed, 4 sent, up to 0 being sent, at least 0 not sent yet; "
+            r"the decoder's block addresses are known \(1 of 8 decoder workers take this request's KV\)",
         )
 
 
